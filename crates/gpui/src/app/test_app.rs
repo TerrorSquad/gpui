@@ -30,7 +30,7 @@ use crate::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
     Render, Size, Task, TestBackgroundExecutorExt as _, TestDispatcher, TextSystem, Window,
     WindowHandle, WindowOptions,
-    app::test_context::{StandaloneApp, TestRuntime, test_window_options},
+    app::test_context::{TestRuntime, test_window_options},
     platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
@@ -40,7 +40,7 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// Unlike [`crate::TestAppContext`], `TestApp` drains ready tasks and delivers
 /// a display tick after each update, including updates through [`AppContext`].
 pub struct TestApp {
-    runtime: Rc<StandaloneApp<TestPlatform>>,
+    runtime: Rc<TestRuntime<TestPlatform>>,
 }
 
 impl AppContext for TestApp {
@@ -87,7 +87,7 @@ impl TestApp {
         let runtime =
             TestRuntime::simulated(&TestDispatcher::new(seed), asset_source, build_platform);
         Self {
-            runtime: Rc::new(StandaloneApp(runtime)),
+            runtime: Rc::new(runtime),
         }
     }
 
@@ -285,7 +285,7 @@ impl Default for TestApp {
 /// A test window with inspection and simulation capabilities.
 pub struct TestAppWindow<V> {
     handle: WindowHandle<V>,
-    runtime: Rc<StandaloneApp<TestPlatform>>,
+    runtime: Rc<TestRuntime<TestPlatform>>,
 }
 
 impl<V: 'static + Render> TestAppWindow<V> {

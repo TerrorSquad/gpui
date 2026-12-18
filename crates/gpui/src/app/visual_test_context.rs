@@ -3,8 +3,7 @@ use crate::{
     ClipboardItem, Entity, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke,
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, Point,
     Render, Result, Size, Task, TextSystem, VisualTestPlatform, Window, WindowBounds, WindowHandle,
-    WindowOptions,
-    app::test_context::{StandaloneApp, TestRuntime},
+    WindowOptions, app::test_context::TestRuntime,
 };
 use anyhow::anyhow;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
@@ -20,7 +19,7 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
-    runtime: Rc<StandaloneApp<VisualTestPlatform>>,
+    runtime: Rc<TestRuntime<VisualTestPlatform>>,
     /// The background executor for running async tasks
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread
@@ -65,7 +64,7 @@ impl VisualTestAppContext {
         Self {
             background_executor: runtime.app.background_executor().clone(),
             foreground_executor: runtime.app.foreground_executor().clone(),
-            runtime: Rc::new(StandaloneApp(runtime)),
+            runtime: Rc::new(runtime),
         }
     }
 

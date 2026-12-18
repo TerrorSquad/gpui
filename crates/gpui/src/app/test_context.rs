@@ -1,12 +1,12 @@
 use crate::{
-    Action, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
-    AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, ClipboardItem, Decorations,
-    DisplayId, Element, Empty, EventEmitter, ForegroundExecutor, Global, GlobalContext, InputEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    SystemNotification, SystemNotificationResponse, Task, TestBackgroundExecutorExt as _,
-    TestDispatcher, TextSystem, Window, WindowBounds, WindowContext, WindowHandle, WindowOptions,
-    WindowVisibility,
+    Action, AnyWindowHandle, App, AppAccessError, AppContext, Application, ApplicationHandle,
+    AssetSource, AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, ClipboardItem,
+    Decorations, DisplayId, Element, Empty, EventEmitter, ForegroundExecutor, Global,
+    GlobalContext, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
+    Render, Result, SharedString, Size, SystemNotification, SystemNotificationResponse, Task,
+    TestBackgroundExecutorExt as _, TestDispatcher, TextSystem, Window, WindowBounds,
+    WindowContext, WindowHandle, WindowOptions, WindowVisibility,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
@@ -17,6 +17,7 @@ use std::{cell::RefCell, future::Future, path::PathBuf, rc::Rc, sync::Arc, time:
 pub(super) struct TestRuntime<P> {
     pub(super) app: ApplicationHandle,
     pub(super) platform: Rc<P>,
+    cleanup: RefCell<Option<Vec<Box<dyn FnOnce()>>>>,
 }
 
 impl<P: Platform + 'static> TestRuntime<P> {
@@ -28,6 +29,7 @@ impl<P: Platform + 'static> TestRuntime<P> {
         Self {
             platform,
             app: application.run_embedded(|_| {}),
+            cleanup: RefCell::new(Some(Vec::new())),
         }
     }
 }
@@ -44,20 +46,40 @@ impl TestRuntime<TestPlatform> {
 
 impl<P> TestRuntime<P> {
     fn quit(&self) {
-        self.app.read(App::quit);
-        self.app.background_executor().run_until_parked();
+        let Some(callbacks) = self.cleanup.take() else {
+            return;
+        };
+        let cleanup = move || {
+            for callback in callbacks {
+                callback();
+            }
+        };
+        let defer = match self.app.try_update(|_| ()) {
+            Ok(()) => false,
+            Err(AppAccessError::Borrowed { .. }) => true,
+            Err(AppAccessError::Quitting | AppAccessError::Released) => return cleanup(),
+        };
+        let shutdown = move |app: &ApplicationHandle| {
+            cleanup();
+            app.read(App::quit);
+            app.background_executor().run_until_parked();
+        };
+        if defer {
+            let app = self.app.clone();
+            self.app
+                .foreground_executor()
+                .spawn(async move { shutdown(&app) })
+                .detach();
+        } else {
+            shutdown(&self.app);
+        }
     }
 }
 
-/// Standalone harnesses have no test macro to drive teardown. Keep the app
-/// running until the last cloned context or window releases its owner.
-#[derive(derive_more::Deref)]
-pub(super) struct StandaloneApp<P>(pub(super) TestRuntime<P>);
-
-impl<P> Drop for StandaloneApp<P> {
+impl<P> Drop for TestRuntime<P> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
-            self.0.quit();
+            self.quit();
         }
     }
 }
@@ -73,8 +95,8 @@ pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 }
 
 /// A context for driving an embedded application with a deterministic scheduler.
-/// `#[gpui::test]` handles teardown. When constructing one manually, call
-/// [`Self::quit`] after the test to run cleanup and shutdown callbacks.
+/// `#[gpui::test]` calls [`Self::quit`] at teardown. Manually created apps
+/// shut down when their last context drops or when explicitly quit.
 #[derive(Clone)]
 pub struct TestAppContext {
     #[doc(hidden)]
@@ -85,7 +107,6 @@ pub struct TestAppContext {
     pub dispatcher: TestDispatcher,
     runtime: Rc<TestRuntime<TestPlatform>>,
     fn_name: Option<&'static str>,
-    on_quit: Rc<RefCell<Vec<Box<dyn FnOnce() + 'static>>>>,
 }
 
 impl AppContext for TestAppContext {
@@ -149,7 +170,6 @@ impl TestAppContext {
             dispatcher,
             runtime,
             fn_name,
-            on_quit: Rc::new(RefCell::new(Vec::default())),
         }
     }
 
@@ -194,18 +214,20 @@ impl TestAppContext {
         Self::build_with_platform(&self.dispatcher, self.fn_name, TestPlatform::new)
     }
 
-    /// Runs test cleanup callbacks, then shuts down the app. Both `#[gpui::test]`
-    /// and `#[gpui::property_test]` call this during teardown.
+    /// Runs cleanup and requests shutdown once across all clones. If called
+    /// during app access, drive the scheduler after that access returns.
     pub fn quit(&self) {
-        for cleanup in self.on_quit.take() {
-            cleanup();
-        }
         self.runtime.quit();
     }
 
-    /// Register cleanup to run when the test ends.
+    /// Register cleanup before app shutdown. Runs immediately if quit has
+    /// already been requested.
     pub fn on_quit(&mut self, f: impl FnOnce() + 'static) {
-        self.on_quit.borrow_mut().push(Box::new(f));
+        if let Some(callbacks) = self.runtime.cleanup.borrow_mut().as_mut() {
+            callbacks.push(Box::new(f));
+            return;
+        }
+        f();
     }
 
     /// Schedules all windows to be redrawn.
@@ -1199,6 +1221,76 @@ mod tests {
         });
         assert!(flushed.get());
         assert!(cx.windows().is_empty());
+    }
+
+    #[test]
+    fn last_test_context_drop_runs_cleanup_before_shutdown() {
+        let mut cx = TestAppContext::single();
+        let last = cx.clone();
+        let cleaned = Rc::new(Cell::new(false));
+        cx.on_quit({
+            let cleaned = cleaned.clone();
+            move || cleaned.set(true)
+        });
+        expect_test_shutdown(&mut cx);
+        drop(cx);
+        assert!(!cleaned.get());
+        drop(last);
+        assert!(cleaned.get());
+    }
+
+    #[gpui::test]
+    fn explicit_quit_does_not_drain_other_apps_again(cx: &mut TestAppContext) {
+        let mut other = cx.new_app();
+        let clone = other.clone();
+        other.on_quit(move || clone.quit());
+        expect_test_shutdown(&mut other);
+        other.quit();
+
+        let ran = Rc::new(Cell::new(false));
+        let flag = ran.clone();
+        cx.foreground_executor()
+            .spawn(async move { flag.set(true) })
+            .detach();
+        other.quit();
+        drop(other);
+        assert!(!ran.get());
+        cx.run_until_parked();
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn last_owner_drop_during_access_quits_on_the_next_scheduler_turn() {
+        for during_update in [true, false] {
+            let mut cx = TestAppContext::single();
+            let handle = cx.application_handle().clone();
+            let weak = handle.to_async();
+            let executor = cx.executor();
+            let cleaned = Rc::new(Cell::new(false));
+            let flag = cleaned.clone();
+            cx.on_quit(move || flag.set(true));
+            expect_test_shutdown(&mut cx);
+            if during_update {
+                handle.update(|_| {
+                    drop(cx);
+                    assert!(!cleaned.get());
+                });
+            } else {
+                handle.read(|_| {
+                    handle.read(|_| drop(cx));
+                    assert!(!cleaned.get());
+                });
+            }
+            drop(handle);
+            assert!(!cleaned.get());
+            assert!(weak.try_read(|_| ()).is_ok());
+            executor.run_until_parked();
+            assert!(cleaned.get());
+            assert!(matches!(
+                weak.try_read(|_| ()),
+                Err(crate::AppAccessError::Released)
+            ));
+        }
     }
 
     #[test]

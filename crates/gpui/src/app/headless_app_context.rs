@@ -13,7 +13,7 @@ use crate::{
     ForegroundExecutor, Pixels, PlatformHeadlessRenderer, PlatformTextSystem, Render, Size,
     TestBackgroundExecutorExt as _, TestDispatcher, TextSystem, Window, WindowHandle,
     WindowOptions,
-    app::test_context::{StandaloneApp, TestRuntime, test_window_options},
+    app::test_context::{TestRuntime, test_window_options},
     platform::TestPlatform,
 };
 use anyhow::Result;
@@ -36,7 +36,7 @@ use std::{sync::Arc, time::Duration};
 /// );
 /// ```
 pub struct HeadlessAppContext {
-    runtime: StandaloneApp<TestPlatform>,
+    runtime: TestRuntime<TestPlatform>,
     /// The background executor for running async tasks.
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread.
@@ -81,7 +81,7 @@ impl HeadlessAppContext {
         Self {
             background_executor: runtime.app.background_executor().clone(),
             foreground_executor: runtime.app.foreground_executor().clone(),
-            runtime: StandaloneApp(runtime),
+            runtime,
         }
     }
 
