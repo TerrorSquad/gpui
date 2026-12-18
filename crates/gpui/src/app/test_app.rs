@@ -30,21 +30,27 @@ use crate::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
     Render, Size, Task, TestBackgroundExecutorExt as _, TestDispatcher, TextSystem, Window,
     WindowHandle, WindowOptions,
-    app::test_context::{StandaloneApp, start_test_app, test_window_options},
+    app::test_context::{StandaloneApp, TestRuntime, test_window_options},
     platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
-/// A test application context with a clean API.
+/// A standalone test application that drives its own event loop.
 ///
-/// Unlike `TestAppContext`, `TestApp` automatically drains ready tasks and
-/// delivers a display tick after each update.
+/// Unlike [`crate::TestAppContext`], `TestApp` drains ready tasks and delivers
+/// a display tick after each update, including updates through [`AppContext`].
 pub struct TestApp {
-    app: Rc<StandaloneApp>,
-    platform: Rc<TestPlatform>,
-    background_executor: BackgroundExecutor,
-    foreground_executor: ForegroundExecutor,
-    text_system: Arc<TextSystem>,
+    runtime: Rc<StandaloneApp<TestPlatform>>,
+}
+
+impl AppContext for TestApp {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
+    }
 }
 
 impl TestApp {
@@ -55,12 +61,12 @@ impl TestApp {
 
     /// Create a new test application with a specific random seed.
     pub fn with_seed(seed: u64) -> Self {
-        Self::build(seed, None, Arc::new(()))
+        Self::build(seed, Arc::new(()), TestPlatform::new)
     }
 
     /// Create a new test application with a custom text system for real font shaping.
     pub fn with_text_system(text_system: Arc<dyn PlatformTextSystem>) -> Self {
-        Self::build(0, Some(text_system), Arc::new(()))
+        Self::with_text_system_and_assets(text_system, Arc::new(()))
     }
 
     /// Create a new test application with a custom text system and asset source.
@@ -68,43 +74,34 @@ impl TestApp {
         text_system: Arc<dyn PlatformTextSystem>,
         asset_source: Arc<dyn crate::AssetSource>,
     ) -> Self {
-        Self::build(0, Some(text_system), asset_source)
+        Self::build(0, asset_source, |executor| {
+            TestPlatform::with_text_system(executor, text_system)
+        })
     }
 
     fn build(
         seed: u64,
-        platform_text_system: Option<Arc<dyn PlatformTextSystem>>,
         asset_source: Arc<dyn crate::AssetSource>,
+        build_platform: impl FnOnce(ForegroundExecutor) -> Rc<TestPlatform>,
     ) -> Self {
-        let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = dispatcher.new_session_executor();
-        let background_executor = foreground_executor.background_executor();
-        let platform = match platform_text_system {
-            Some(ts) => TestPlatform::with_text_system(foreground_executor.clone(), ts),
-            None => TestPlatform::new(foreground_executor.clone()),
-        };
-        let (app, text_system) = start_test_app(platform.clone(), asset_source);
-
+        let runtime =
+            TestRuntime::simulated(&TestDispatcher::new(seed), asset_source, build_platform);
         Self {
-            app: Rc::new(StandaloneApp(app)),
-            platform,
-            background_executor,
-            foreground_executor,
-            text_system,
+            runtime: Rc::new(StandaloneApp(runtime)),
         }
     }
 
     /// Run a closure with mutable access to the App context.
     /// Automatically runs until parked after the closure completes.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        let result = self.app.update(f);
+        let result = self.runtime.app.update(f);
         self.run_until_parked();
         result
     }
 
     /// Run a closure with read-only access to the App context.
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        self.app.read(f)
+        self.runtime.app.read(f)
     }
 
     /// Create a new entity in the app.
@@ -112,7 +109,7 @@ impl TestApp {
         &mut self,
         build: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
-        self.update(|cx| cx.new(build))
+        AppContext::new(self, build)
     }
 
     /// Update an entity.
@@ -121,7 +118,7 @@ impl TestApp {
         entity: &Entity<T>,
         f: impl FnOnce(&mut T, &mut Context<T>) -> R,
     ) -> R {
-        self.update(|cx| entity.update(cx, f))
+        entity.update(self, f)
     }
 
     /// Read an entity.
@@ -130,7 +127,7 @@ impl TestApp {
         entity: &Entity<T>,
         f: impl FnOnce(&T, &App) -> R,
     ) -> R {
-        self.read(|cx| f(entity.read(cx), cx))
+        entity.read_with(self, f)
     }
 
     /// Open a test window with the given root view, using maximized bounds.
@@ -149,6 +146,7 @@ impl TestApp {
         build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
     ) -> TestAppWindow<V> {
         let handle = self
+            .runtime
             .app
             .open_window(options, |window, cx| cx.new(|cx| build_view(window, cx)))
             .unwrap();
@@ -156,19 +154,18 @@ impl TestApp {
 
         TestAppWindow {
             handle,
-            app: self.app.clone(),
-            platform: self.platform.clone(),
+            runtime: self.runtime.clone(),
         }
     }
 
     /// Drain ready tasks and deliver one display tick without advancing time.
     pub fn run_until_parked(&self) {
-        self.platform.run_until_parked();
+        self.runtime.platform.run_until_parked();
     }
 
     /// Advance the simulated clock by the given duration.
     pub fn advance_clock(&self, duration: Duration) {
-        self.background_executor.advance_clock(duration);
+        self.background_executor().advance_clock(duration);
     }
 
     /// Spawn a future on the foreground executor.
@@ -177,7 +174,7 @@ impl TestApp {
         Fut: Future<Output = R> + 'static,
         R: 'static,
     {
-        self.foreground_executor.spawn(f(self.to_async()))
+        self.foreground_executor().spawn(f(self.to_async()))
     }
 
     /// Spawn a future on the background executor.
@@ -185,27 +182,27 @@ impl TestApp {
     where
         R: Send + 'static,
     {
-        self.background_executor.spawn(future)
+        self.background_executor().spawn(future)
     }
 
     /// Get an async handle to the app.
     pub fn to_async(&self) -> AsyncApp {
-        self.app.to_async()
+        self.runtime.app.to_async()
     }
 
     /// Get the background executor.
     pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
+        self.runtime.app.background_executor()
     }
 
     /// Get the foreground executor.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
+        self.runtime.app.foreground_executor()
     }
 
     /// Get the text system.
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        self.runtime.app.text_system()
     }
 
     /// Check if a global of the given type exists.
@@ -220,7 +217,7 @@ impl TestApp {
 
     /// Read a global value.
     pub fn read_global<G: Global, R>(&self, f: impl FnOnce(&G, &App) -> R) -> R {
-        self.read(|cx| f(cx.global(), cx))
+        AppContext::read_global(self, f)
     }
 
     /// Update a global value.
@@ -232,27 +229,27 @@ impl TestApp {
 
     /// Write text to the simulated clipboard.
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item);
+        self.runtime.platform.write_to_clipboard(item);
     }
 
     /// Read from the simulated clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
+        self.runtime.platform.read_from_clipboard()
     }
 
     /// Returns the last URL opened via `cx.open_url()`.
     pub fn opened_url(&self) -> Option<String> {
-        self.platform.opened_url()
+        self.runtime.platform.opened_url()
     }
 
     /// Get the path that was opened via `cx.open_with_system()`.
     pub fn opened_path(&self) -> Option<std::path::PathBuf> {
-        self.platform.opened_path()
+        self.runtime.platform.opened_path()
     }
 
     /// Check if a file path prompt is pending.
     pub fn did_prompt_for_new_path(&self) -> bool {
-        self.platform.did_prompt_for_new_path()
+        self.runtime.platform.did_prompt_for_new_path()
     }
 
     /// Simulate answering a path selection dialog.
@@ -260,17 +257,17 @@ impl TestApp {
         &self,
         select: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
     ) {
-        self.platform.simulate_new_path_selection(select);
+        self.runtime.platform.simulate_new_path_selection(select);
     }
 
     /// Check if a prompt dialog is pending.
     pub fn has_pending_prompt(&self) -> bool {
-        self.platform.has_pending_prompt()
+        self.runtime.platform.has_pending_prompt()
     }
 
     /// Simulate answering a prompt dialog.
     pub fn simulate_prompt_answer(&self, button: &str) {
-        self.platform.simulate_prompt_answer(button);
+        self.runtime.platform.simulate_prompt_answer(button);
     }
 
     /// Get all open windows.
@@ -288,8 +285,7 @@ impl Default for TestApp {
 /// A test window with inspection and simulation capabilities.
 pub struct TestAppWindow<V> {
     handle: WindowHandle<V>,
-    app: Rc<StandaloneApp>,
-    platform: Rc<TestPlatform>,
+    runtime: Rc<StandaloneApp<TestPlatform>>,
 }
 
 impl<V: 'static + Render> TestAppWindow<V> {
@@ -300,45 +296,47 @@ impl<V: 'static + Render> TestAppWindow<V> {
 
     /// Get the root view entity.
     pub fn root(&self) -> Entity<V> {
-        self.app
-            .read(|cx| self.handle.entity(cx))
+        self.handle
+            .entity(&self.runtime.app)
             .expect("window or root view not found")
     }
 
     /// Update the root view.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R) -> R {
         let result = self
+            .runtime
             .app
             .update(|cx| self.handle.update(cx, f))
             .expect("window not found");
-        self.platform.run_until_parked();
+        self.runtime.platform.run_until_parked();
         result
     }
 
     /// Read the root view.
     pub fn read<R>(&self, f: impl FnOnce(&V, &App) -> R) -> R {
-        self.app
-            .read(|cx| self.handle.read_with(cx, f))
+        self.handle
+            .read_with(&self.runtime.app, f)
             .expect("window or root view not found")
     }
 
     /// Get the window title.
     pub fn title(&self) -> Option<String> {
-        self.platform.window(self.handle.into())?.title()
+        self.runtime.platform.window(self.handle.into())?.title()
     }
 
     /// Simulate a keystroke.
     pub fn simulate_keystroke(&mut self, keystroke: &str) {
-        let os = self.app.read(|cx| cx.platform_info().os);
+        let os = self.runtime.app.read(|cx| cx.platform_info().os);
         let keystroke = Keystroke::parse_with_os(keystroke, os).unwrap();
-        self.app
+        self.runtime
+            .app
             .update(|app| {
                 app.update_window(self.handle.into(), |_, window, cx| {
                     window.dispatch_keystroke(keystroke, cx);
                 })
             })
             .unwrap();
-        self.platform.run_until_parked();
+        self.runtime.platform.run_until_parked();
     }
 
     /// Simulate multiple keystrokes (space-separated).
@@ -405,29 +403,31 @@ impl<V: 'static + Render> TestAppWindow<V> {
     /// Deliver a pending frame before platform input so hit testing uses the
     /// latest layout. Drain ready work and a display tick after dispatch.
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        self.platform
+        self.runtime
+            .platform
             .simulate_event(self.handle.into(), event.to_platform_input());
     }
 
     /// Simulate resizing the window.
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
-        if let Some(mut window) = self.platform.window(self.handle.into()) {
+        if let Some(mut window) = self.runtime.platform.window(self.handle.into()) {
             window.simulate_resize(size);
         }
-        self.platform.run_until_parked();
+        self.runtime.platform.run_until_parked();
     }
 
     /// Simulate the window moving to a display with a different scale factor.
     pub fn simulate_scale_factor_change(&mut self, scale_factor: f32) {
-        if let Some(mut window) = self.platform.window(self.handle.into()) {
+        if let Some(mut window) = self.runtime.platform.window(self.handle.into()) {
             window.simulate_scale_factor_change(scale_factor);
         }
-        self.platform.run_until_parked();
+        self.runtime.platform.run_until_parked();
     }
 
     /// Force a redraw of the window.
     pub fn draw(&mut self) {
-        self.platform
+        self.runtime
+            .platform
             .window(self.handle.into())
             .expect("window not found")
             .simulate_frame_request(crate::RequestFrameOptions {
@@ -442,8 +442,7 @@ impl<V> Clone for TestAppWindow<V> {
     fn clone(&self) -> Self {
         Self {
             handle: self.handle,
-            app: self.app.clone(),
-            platform: self.platform.clone(),
+            runtime: self.runtime.clone(),
         }
     }
 }
@@ -452,6 +451,7 @@ impl<V> Clone for TestAppWindow<V> {
 mod tests {
     use super::*;
     use crate::{FocusHandle, Focusable, div, prelude::*};
+    use std::cell::Cell;
 
     struct Counter {
         count: usize,
@@ -500,17 +500,49 @@ mod tests {
     }
 
     #[test]
+    fn app_and_window_updates_drain_ready_work() {
+        let polled = Rc::new(Cell::new(0));
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            let polled = polled.clone();
+            cx.foreground_executor()
+                .spawn(async move { polled.set(1) })
+                .detach();
+        });
+        assert_eq!(polled.get(), 1);
+
+        let entity = app.new_entity(|_| ());
+        entity.update(&mut app, |_, cx| {
+            let polled = polled.clone();
+            cx.foreground_executor()
+                .spawn(async move { polled.set(2) })
+                .detach();
+        });
+        assert_eq!(polled.get(), 2);
+
+        let mut window = app.open_window(|_, _| crate::Empty);
+        window.update(|_, _, cx| {
+            let polled = polled.clone();
+            cx.foreground_executor()
+                .spawn(async move { polled.set(3) })
+                .detach();
+        });
+        assert_eq!(polled.get(), 3);
+    }
+
+    #[test]
     fn closing_a_window_unregisters_it_while_its_state_is_still_inspectable() {
         let mut app = TestApp::new();
         let mut window = app.open_window(|_, _| crate::EmptyView);
         let handle = window.handle().into();
-        let inspection = app.platform.window(handle).unwrap();
+        let platform = app.runtime.platform.clone();
+        let inspection = platform.window(handle).unwrap();
         window.update(|_, window, _| window.activate_window());
-        assert_eq!(app.platform.active_window(), Some(handle));
+        assert_eq!(platform.active_window(), Some(handle));
 
         window.update(|_, window, _| window.remove_window());
-        assert!(app.platform.window(handle).is_none());
-        assert_eq!(app.platform.active_window(), None);
+        assert!(platform.window(handle).is_none());
+        assert_eq!(platform.active_window(), None);
         drop(inspection);
     }
 
@@ -549,7 +581,7 @@ mod tests {
             visible: false,
             pressed: false,
         });
-        app.app.update(|cx| {
+        app.runtime.app.update(|cx| {
             window
                 .handle()
                 .update(cx, |button, _, cx| {
@@ -569,10 +601,10 @@ mod tests {
     fn simulated_mouse_motion_restores_the_cursor() {
         let mut app = TestApp::new();
         let mut window = app.open_window(|_, _| crate::EmptyView);
-        app.platform.hide_cursor_until_mouse_moves();
-        assert!(!app.platform.is_cursor_visible());
+        app.runtime.platform.hide_cursor_until_mouse_moves();
+        assert!(!app.runtime.platform.is_cursor_visible());
         window.simulate_mouse_move(crate::point(crate::px(10.), crate::px(10.)));
-        assert!(app.platform.is_cursor_visible());
+        assert!(app.runtime.platform.is_cursor_visible());
     }
 
     #[test]

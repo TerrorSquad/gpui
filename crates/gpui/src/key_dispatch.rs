@@ -1040,12 +1040,12 @@ mod tests {
     fn setup_pending_input_test(
         cx: &mut TestAppContext,
         bindings: impl IntoIterator<Item = KeyBinding>,
-    ) -> (&mut VisualTestContext, Rc<Cell<usize>>, Rc<Cell<usize>>) {
+    ) -> (VisualTestContext, Rc<Cell<usize>>, Rc<Cell<usize>>) {
         cx.update(|cx| cx.bind_keys(bindings));
 
         let action_count = Rc::new(Cell::new(0));
         let secondary_action_count = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, cx| PendingInputTestView {
+        let (view, mut cx) = cx.add_window_view(|_, cx| PendingInputTestView {
             focus_handle: cx.focus_handle(),
             action_count: action_count.clone(),
             secondary_action_count: secondary_action_count.clone(),
@@ -1097,7 +1097,7 @@ mod tests {
 
     fn setup_pending_input_timeout_test(
         cx: &mut TestAppContext,
-    ) -> (&mut VisualTestContext, Rc<Cell<usize>>, Rc<Cell<usize>>) {
+    ) -> (VisualTestContext, Rc<Cell<usize>>, Rc<Cell<usize>>) {
         setup_pending_input_test(
             cx,
             [
@@ -1118,9 +1118,9 @@ mod tests {
 
     fn setup_altgr_test(
         cx: &mut TestAppContext,
-    ) -> (Entity<PendingTextInputTestView>, &mut VisualTestContext) {
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
-        test.update_in(cx, |test, window, cx| {
+    ) -> (Entity<PendingTextInputTestView>, VisualTestContext) {
+        let (test, mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(&mut cx, |test, window, cx| {
             window.focus(&test.focus_handle, cx);
             window.activate_window();
             cx.bind_keys([KeyBinding::new("ctrl-alt-a", TestAction, Some("Terminal"))]);
@@ -1487,7 +1487,7 @@ mod tests {
             cx.bind_keys([KeyBinding::new("ctrl-d h", TestAction, None)]);
         });
 
-        let (test, cx) = cx.add_window_view(|_, cx| CustomElement::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| CustomElement::new(cx));
         let focus_handle = test.update(cx, |test, _| test.focus_handle.clone());
 
         let pending_input_changed_count = Rc::new(RefCell::new(0usize));
@@ -1580,7 +1580,7 @@ mod tests {
 
     #[crate::test]
     fn test_standalone_modifier_dispatch(cx: &mut TestAppContext) {
-        let (cx, action_count, _) =
+        let (ref mut cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
         let intercepted_keystrokes = Rc::new(RefCell::new(Vec::new()));
         let should_consume = Rc::new(Cell::new(true));
@@ -1640,7 +1640,7 @@ mod tests {
 
     #[crate::test]
     fn test_unbound_standalone_modifier_observation(cx: &mut TestAppContext) {
-        let (cx, _, _) = setup_pending_input_test(cx, []);
+        let (ref mut cx, _, _) = setup_pending_input_test(cx, []);
         let terminal_context = terminal_context();
         let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
 
@@ -1703,7 +1703,7 @@ mod tests {
         });
         let consume = Rc::new(Cell::new(true));
         let releases = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, cx| ModifierListenerTestView {
+        let (view, ref mut cx) = cx.add_window_view(|_, cx| ModifierListenerTestView {
             focus_handle: cx.focus_handle(),
             consume: consume.clone(),
             releases: releases.clone(),
@@ -1735,7 +1735,7 @@ mod tests {
 
     #[crate::test]
     fn test_pending_modifier_observed_when_binding_resolves(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+        let (ref mut cx, action_count, secondary_action_count) = setup_pending_input_test(
             cx,
             [
                 KeyBinding::new("shift", TestAction, Some("Terminal")),
@@ -1778,7 +1778,7 @@ mod tests {
 
     #[crate::test]
     fn test_combined_shortcut_has_no_standalone_modifier(cx: &mut TestAppContext) {
-        let (cx, action_count, _) = setup_pending_input_test(
+        let (ref mut cx, action_count, _) = setup_pending_input_test(
             cx,
             [
                 KeyBinding::new("shift", TestAction, Some("Terminal")),
@@ -1822,7 +1822,7 @@ mod tests {
 
     #[crate::test]
     fn test_pointer_and_capslock_input_cancel_pending_modifier_tap(cx: &mut TestAppContext) {
-        let (cx, action_count, _) =
+        let (ref mut cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
         let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
 
@@ -1882,7 +1882,7 @@ mod tests {
 
     #[crate::test]
     fn test_drag_motion_cancels_modifier_tap_but_passive_motion_does_not(cx: &mut TestAppContext) {
-        let (cx, action_count, _) =
+        let (mut cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
         let start = crate::point(crate::px(10.), crate::px(10.));
         let end = crate::point(crate::px(30.), crate::px(30.));
@@ -1902,7 +1902,7 @@ mod tests {
 
     #[crate::test]
     fn test_external_drag_and_drop_cancel_modifier_taps(cx: &mut TestAppContext) {
-        let (cx, action_count, _) =
+        let (mut cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
         let position = crate::point(crate::px(10.), crate::px(10.));
         cx.simulate_event(crate::FileDropEvent::Entered {
@@ -1922,7 +1922,7 @@ mod tests {
 
     #[crate::test]
     fn test_capslock_change_and_modifier_press_in_one_event(cx: &mut TestAppContext) {
-        let (cx, action_count, _) =
+        let (mut cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
         cx.simulate_event(crate::ModifiersChangedEvent {
             modifiers: Modifiers::shift(),
@@ -1936,7 +1936,7 @@ mod tests {
     fn test_inactive_window_and_activation_change_cancel_pending_modifier_tap(
         cx: &mut TestAppContext,
     ) {
-        let (cx, action_count, _) =
+        let (ref mut cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
         let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
 
@@ -1981,7 +1981,7 @@ mod tests {
 
     #[crate::test]
     fn test_standalone_modifier_tap_switches_input_modality_to_keyboard(cx: &mut TestAppContext) {
-        let (cx, action_count, _) =
+        let (mut cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
 
         cx.simulate_click(
@@ -2010,7 +2010,7 @@ mod tests {
 
     #[crate::test]
     fn test_keystroke_input_preference(cx: &mut TestAppContext) {
-        let (test, cx) = setup_altgr_test(cx);
+        let (test, ref mut cx) = setup_altgr_test(cx);
         let intercepted_preferences = Rc::new(RefCell::new(Vec::new()));
         let observed_preferences = Rc::new(RefCell::new(Vec::new()));
         let _interceptor = cx.update(|_, cx| {
@@ -2070,7 +2070,7 @@ mod tests {
 
     #[crate::test]
     fn test_input_preference_rechecked_after_interception(cx: &mut TestAppContext) {
-        let (test, cx) = setup_altgr_test(cx);
+        let (test, ref mut cx) = setup_altgr_test(cx);
         let accepts_text_input = test.read_with(cx, |test, _| test.accepts_text_input.clone());
         let _interceptor = cx.update(|_, cx| {
             cx.intercept_keystrokes({
@@ -2120,7 +2120,7 @@ mod tests {
 
     #[crate::test]
     fn test_keystroke_interceptors_can_consume_preferred_character_input(cx: &mut TestAppContext) {
-        let (test, cx) = setup_altgr_test(cx);
+        let (test, ref mut cx) = setup_altgr_test(cx);
         let intercepted = Rc::new(Cell::new(false));
         let _interceptor = cx.update(|_, cx| {
             cx.intercept_keystrokes({
@@ -2141,7 +2141,7 @@ mod tests {
 
     #[crate::test]
     fn test_consumed_modifier_preserves_pending_input(cx: &mut TestAppContext) {
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
             window.focus(&test.focus_handle, cx);
             window.activate_window();
@@ -2202,7 +2202,7 @@ mod tests {
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new("j k", TestAction, Some("Terminal"))]);
         });
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         let focus_handle = test.update(cx, |test, _| test.focus_handle.clone());
         cx.update(|window, cx| {
             window.focus(&focus_handle, cx);
@@ -2233,7 +2233,8 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_dispatches_shorter_binding(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
         cx.update(|window, _| {
             assert_eq!(
@@ -2266,7 +2267,8 @@ mod tests {
 
     #[crate::test]
     fn test_running_pending_input_timeout_resets_when_binding_advances(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
         cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 4 / 5);
@@ -2297,7 +2299,7 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_starts_when_binding_becomes_ambiguous(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+        let (ref mut cx, action_count, secondary_action_count) = setup_pending_input_test(
             cx,
             [
                 KeyBinding::new("ctrl-b h", SecondaryTestAction, Some("Terminal")),
@@ -2332,7 +2334,7 @@ mod tests {
     fn test_invalid_continuation_while_timeout_paused_replays_pending_input(
         cx: &mut TestAppContext,
     ) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+        let (ref mut cx, action_count, secondary_action_count) = setup_pending_input_test(
             cx,
             [
                 KeyBinding::new("ctrl-b", TestAction, Some("Terminal")),
@@ -2367,7 +2369,8 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_pauses_and_resumes(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
         cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 7 / 10);
@@ -2418,7 +2421,8 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_resumes_when_owner_is_released(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
         cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 7 / 10);
@@ -2452,7 +2456,8 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_resets_when_binding_advances(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
         cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
         cx.run_until_parked();
@@ -2499,7 +2504,8 @@ mod tests {
 
     #[crate::test]
     fn test_clearing_pending_input_invalidates_timeout_pause(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
         let pause_owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
         cx.update(|window, cx| {
@@ -2523,7 +2529,7 @@ mod tests {
     fn text_input_hides_cursor_until_mouse_motion(cx: &mut TestAppContext) {
         use crate::{CursorHideMode, point, px};
 
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
             window.focus(&test.focus_handle, cx);
             window.activate_window();
@@ -2569,7 +2575,7 @@ mod tests {
 
     #[crate::test]
     fn test_ime_shortcut_candidates(cx: &mut TestAppContext) {
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
             window.focus(&test.focus_handle, cx);
             window.activate_window();
@@ -2623,7 +2629,7 @@ mod tests {
             cx.bind_keys([KeyBinding::new("ctrl-b h", TestAction, Some("Terminal"))]);
             cx.bind_keys([KeyBinding::new("ctrl-x k", TestAction, Some("Terminal"))]);
         });
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         let focus_handle = test.update(cx, |test, _| test.focus_handle.clone());
         cx.update(|window, cx| {
             window.focus(&focus_handle, cx);

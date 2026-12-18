@@ -123,6 +123,7 @@ pub struct ApplicationHandle {
 
 impl ApplicationHandle {
     /// Reads the application without beginning an update or flushing effects.
+    /// Panics while waiting for quit futures or during a conflicting update.
     #[track_caller]
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
         self.cell.read(f)
@@ -135,7 +136,7 @@ impl ApplicationHandle {
     }
 
     /// Updates the application and flushes synchronous effects before returning.
-    /// Panics if the application is already borrowed.
+    /// Panics while waiting for quit futures or if the application is already borrowed.
     #[track_caller]
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
         self.cell.update(f)
@@ -157,14 +158,28 @@ impl ApplicationHandle {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> Result<WindowHandle<V>> {
-        self.cell
-            .try_update(|cx| cx.open_window_sync(options, build_root_view))?
+        self.try_update(|cx| cx.open_window_sync(options, build_root_view))?
     }
 
     /// An [`AsyncApp`] for use across await points. It holds the app weakly; keeping the
-    /// app alive remains this handle's job.
+    /// app alive remains this handle's job. Does not borrow [`App`].
     pub fn to_async(&self) -> AsyncApp {
-        self.read(App::to_async)
+        self.cell.resources.to_async(Rc::downgrade(&self.cell))
+    }
+
+    /// Returns the app's foreground executor without borrowing [`App`].
+    pub fn foreground_executor(&self) -> &ForegroundExecutor {
+        &self.cell.resources.foreground_executor
+    }
+
+    /// Returns the app's background executor without borrowing [`App`].
+    pub fn background_executor(&self) -> &BackgroundExecutor {
+        &self.cell.resources.background_executor
+    }
+
+    /// Returns the app's text system without borrowing [`App`].
+    pub fn text_system(&self) -> &Arc<TextSystem> {
+        &self.cell.resources.text_system
     }
 }
 
@@ -302,8 +317,10 @@ impl Application {
         F: 'static + FnOnce(&mut App),
     {
         let platform = self.platform.clone();
-        let cell = App::new_app(self);
-        let app = cell.clone();
+        let handle = ApplicationHandle {
+            cell: App::new_app(self),
+        };
+        let app = handle.clone();
         platform.run(Box::new(move || {
             app.update(|cx| {
                 // Some platforms only connect to their display server in `run`.
@@ -313,7 +330,7 @@ impl Application {
                 on_finish_launching(cx);
             });
         }));
-        ApplicationHandle { cell }
+        handle
     }
 
     /// Register a handler to be invoked when the platform instructs the application
@@ -895,18 +912,35 @@ impl SystemWindowTabController {
     }
 }
 
+#[derive(Clone)]
+struct AppResources {
+    foreground_executor: ForegroundExecutor,
+    background_executor: BackgroundExecutor,
+    text_system: Arc<TextSystem>,
+    // Shutdown drives futures while holding the exclusive application borrow.
+    quitting: Rc<Cell<bool>>,
+}
+
+impl AppResources {
+    fn to_async(&self, app: Weak<AppCell>) -> AsyncApp {
+        AsyncApp::new(
+            app,
+            self.foreground_executor.clone(),
+            self.background_executor.clone(),
+        )
+    }
+}
+
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
 pub struct App {
     this: Weak<AppCell>,
     pub(crate) platform: Rc<dyn Platform>,
-    text_system: Arc<TextSystem>,
+    resources: AppResources,
 
     pub(crate) actions: Rc<ActionRegistry>,
     drag: DragState,
-    pub(crate) background_executor: BackgroundExecutor,
-    pub(crate) foreground_executor: ForegroundExecutor,
     #[cfg(feature = "profiler")]
     foreground_journal: crate::profiler::journal::ForegroundJournal,
     #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1000,7 +1034,6 @@ pub struct App {
     pub(crate) accessibility_force_disabled: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
-    quitting: Rc<Cell<bool>>,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
@@ -1035,6 +1068,13 @@ impl App {
             crate::profiler::journal::install_foreground_journal(&background_executor);
         let synced_animation_epoch = background_executor.now();
 
+        let file_system = Arc::new(LocalFileSystem::new(background_executor.clone()));
+        let resources = AppResources {
+            foreground_executor,
+            background_executor,
+            text_system: text_system.clone(),
+            quitting: Rc::new(Cell::new(false)),
+        };
         let entities = EntityMap::new();
         let keyboard_layout = platform.keyboard_layout();
         let keyboard_mapper = keyboard_layout.mapper();
@@ -1047,15 +1087,13 @@ impl App {
             AppCell::new(App {
                 this: this.clone(),
                 platform: platform.clone(),
-                text_system: text_system.clone(),
+                resources,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
                 drag: DragState::default(),
-                file_system: Arc::new(LocalFileSystem::new(background_executor.clone())),
+                file_system,
                 image_decoder,
-                background_executor,
-                foreground_executor,
                 #[cfg(feature = "profiler")]
                 foreground_journal,
                 #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1111,7 +1149,6 @@ impl App {
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode,
-                quitting: Rc::new(Cell::new(false)),
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
@@ -1280,11 +1317,13 @@ impl App {
         self.windows.clear();
         self.window_handles.clear();
         self.flush_effects();
-        self.quitting.set(true);
+        self.resources.quitting.set(true);
+        let _quitting = DropGuard::new(&self.resources.quitting, |quitting| quitting.set(false));
 
         let futures = futures::future::join_all(futures);
         #[cfg(not(target_family = "wasm"))]
         if self
+            .resources
             .foreground_executor
             .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
             .is_err()
@@ -1292,9 +1331,7 @@ impl App {
             log::error!("timed out waiting on app_will_quit");
         }
         #[cfg(target_family = "wasm")]
-        self.foreground_executor.spawn(futures).detach();
-
-        self.quitting.set(false);
+        self.resources.foreground_executor.spawn(futures).detach();
     }
 
     /// Get the id of the current keyboard layout
@@ -1635,11 +1672,11 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Task<anyhow::Result<WindowHandle<V>>> {
-        if self.quitting.get() {
-            return Task::ready(Err(anyhow::anyhow!("app is quitting")));
+        if self.resources.quitting.get() {
+            return Task::ready(Err(AppAccessError::Quitting.into()));
         }
         self.spawn(async move |cx: &mut AsyncApp| {
-            cx.update(|cx| cx.open_window_sync(options, build_root_view))
+            cx.try_update(|cx| cx.open_window_sync(options, build_root_view))?
         })
     }
 
@@ -1648,8 +1685,8 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
-        if self.quitting.get() {
-            anyhow::bail!("app is quitting");
+        if self.resources.quitting.get() {
+            return Err(AppAccessError::Quitting.into());
         }
         self.update(|cx| {
             let id = cx.windows.insert(None);
@@ -2526,30 +2563,26 @@ impl App {
     /// Creates an `AsyncApp`, which can be cloned and has a static lifetime
     /// so it can be held across `await` points.
     pub fn to_async(&self) -> AsyncApp {
-        AsyncApp {
-            app: self.this.clone(),
-            background_executor: self.background_executor.clone(),
-            foreground_executor: self.foreground_executor.clone(),
-        }
+        self.resources.to_async(self.this.clone())
     }
 
     /// Obtains a reference to the executor, which can be used to spawn futures.
     pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
+        &self.resources.background_executor
     }
 
     /// Whether this app runs on the deterministic test scheduler. See
     /// [`BackgroundExecutor::is_test`].
     pub fn is_test(&self) -> bool {
-        self.background_executor.is_test()
+        self.background_executor().is_test()
     }
 
     /// Obtains a reference to the executor, which can be used to spawn futures.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        if self.quitting.get() {
+        if self.resources.quitting.get() {
             panic!("Can't spawn on main thread after on_app_quit")
         };
-        &self.foreground_executor
+        &self.resources.foreground_executor
     }
 
     /// Returns the foreground work journal for this app's foreground thread.
@@ -2609,7 +2642,8 @@ impl App {
     {
         let mut cx = self.prepare_spawn();
 
-        self.foreground_executor
+        self.resources
+            .foreground_executor
             .spawn_boxed(async move { f(&mut cx).await }.boxed_local())
     }
 
@@ -2621,13 +2655,14 @@ impl App {
         AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static,
         R: 'static,
     {
-        if self.quitting.get() {
+        if self.resources.quitting.get() {
             debug_panic!("Can't spawn on main thread after on_app_quit")
         };
 
         let mut cx = self.to_async();
 
-        self.foreground_executor
+        self.resources
+            .foreground_executor
             .spawn_with_priority(priority, async move { f(&mut cx).await }.boxed_local())
     }
 
@@ -2646,13 +2681,13 @@ impl App {
 
     #[cfg(feature = "bench-support")]
     fn set_asset_source(&mut self, source: Arc<dyn AssetSource>) {
-        self.svg_renderer = SvgRenderer::new(source.clone(), self.text_system.clone());
+        self.svg_renderer = SvgRenderer::new(source.clone(), self.text_system().clone());
         self.asset_source = source;
     }
 
     /// Accessor for the text system.
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        &self.resources.text_system
     }
 
     /// Invokes a callback with grapheme clusters that exhausted font fallback.
@@ -2671,7 +2706,7 @@ impl App {
     ) -> Subscription {
         let registration = self.missing_glyph_callback.replace(Box::new(callback));
 
-        if let Some(mut receiver) = self.text_system.take_missing_glyph_receiver() {
+        if let Some(mut receiver) = self.text_system().take_missing_glyph_receiver() {
             let callback = self.missing_glyph_callback.clone();
             self.spawn(async move |cx| {
                 while let Ok(missing_glyphs) = receiver.recv().await {
@@ -2680,10 +2715,10 @@ impl App {
             })
             .detach();
         }
-        self.text_system.enable_missing_glyph_reporting();
+        self.text_system().enable_missing_glyph_reporting();
 
         let callback = self.missing_glyph_callback.clone();
-        let text_system = self.text_system.clone();
+        let text_system = self.text_system().clone();
         Subscription::new(move || {
             if callback.remove(&registration) {
                 text_system.disable_missing_glyph_reporting();
@@ -3382,7 +3417,7 @@ impl App {
     #[inline(never)]
     #[track_caller]
     fn prepare_spawn(&self) -> AsyncApp {
-        if self.quitting.get() {
+        if self.resources.quitting.get() {
             debug_panic!("Can't spawn on main thread after on_app_quit")
         };
         self.to_async()
@@ -3436,12 +3471,14 @@ impl App {
             .get(window.id)
             .context("window not found")?
             .as_deref()
-            .expect("attempted to read a window that is already on the stack");
+            .context("window is already on the stack")?;
 
-        let root_view = window.root.clone().unwrap();
-        root_view
+        window
+            .root
+            .clone()
+            .context("window has no root view")?
             .downcast::<T>()
-            .map_err(|_| anyhow!("root view's type has changed"))
+            .map_err(|_| anyhow!("the type of the window's root view has changed"))
     }
 }
 
@@ -3653,8 +3690,8 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        TestAppContext, Window, WindowOptions,
+        AppAccessError, AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph,
+        Render, TestAppContext, Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -3806,44 +3843,120 @@ mod test {
             .expect("window exists");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
-    async fn open_window_rejects_requests_while_quitting(cx: &mut TestAppContext) {
-        let async_app = cx.update(|cx| cx.to_async());
-        cx.update(|cx| cx.quitting.set(true));
-        let app_request =
-            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
-        let async_request =
-            async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-        assert_eq!(
-            app_request.await.unwrap_err().to_string(),
-            "app is quitting"
-        );
-        assert_eq!(
-            async_request.await.unwrap_err().to_string(),
-            "app is quitting"
-        );
+    fn app_handle_access_during_shutdown(cx: &mut TestAppContext) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let completed = Rc::new(Cell::new(false));
+        let handle = cx.application_handle().clone();
+        let window = cx.add_window(|_, _| Empty);
+        let async_window = window
+            .update(cx, |_, window, app| window.to_async(app))
+            .unwrap();
+        cx.update(|app| {
+            let completed = completed.clone();
+            app.on_app_quit(move |_| {
+                let completed = completed.clone();
+                let handle = handle.clone();
+                let mut async_window = async_window.clone();
+                async move {
+                    let async_app = handle.to_async();
+                    assert!(matches!(
+                        handle.try_read(|_| unreachable!()),
+                        Err(AppAccessError::Quitting)
+                    ));
+                    assert!(matches!(
+                        async_app.try_update(|_| unreachable!()),
+                        Err(AppAccessError::Quitting)
+                    ));
+                    for panic in [
+                        catch_unwind(AssertUnwindSafe(|| handle.read(|_| ()))),
+                        catch_unwind(AssertUnwindSafe(|| handle.update(|_| ()))),
+                        catch_unwind(AssertUnwindSafe(|| async_app.read_app(|_| ()))),
+                        catch_unwind(AssertUnwindSafe(|| async_app.update(|_| ()))),
+                        catch_unwind(AssertUnwindSafe(|| {
+                            async_window
+                                .new::<()>(|_| panic!("shutdown must not run an entity builder"));
+                        })),
+                    ] {
+                        let message = panic.expect_err("app access during shutdown must panic");
+                        assert!(
+                            message
+                                .downcast_ref::<String>()
+                                .unwrap()
+                                .contains("app is quitting")
+                        );
+                    }
+                    let request = async_app
+                        .open_window::<Empty>(WindowOptions::default(), |_, _| {
+                            panic!("shutdown must not run a new window builder")
+                        });
+                    assert!(matches!(
+                        request.await.unwrap_err().downcast_ref(),
+                        Some(AppAccessError::Quitting)
+                    ));
+                    completed.set(true);
+                }
+            })
+            .detach();
+            app.quit();
+        });
+        cx.run_until_parked();
+        assert!(completed.get());
         assert!(cx.windows().is_empty());
-        cx.update(|cx| cx.quitting.set(false));
     }
 
     #[gpui::test]
-    async fn open_window_rechecks_quitting_when_request_executes(cx: &mut TestAppContext) {
-        let async_app = cx.update(|cx| cx.to_async());
-        let app_request =
-            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
-        let async_request =
-            async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-        cx.update(|cx| cx.quitting.set(true));
-        assert_eq!(
-            app_request.await.unwrap_err().to_string(),
-            "app is quitting"
-        );
-        assert_eq!(
-            async_request.await.unwrap_err().to_string(),
-            "app is quitting"
-        );
-        assert!(cx.windows().is_empty());
-        cx.update(|cx| cx.quitting.set(false));
+    async fn app_handle_resources_do_not_borrow_or_keep_the_app_alive(cx: &TestAppContext) {
+        let platform = crate::platform::TestPlatform::new(cx.foreground_executor().clone());
+        let app = crate::Application::with_platform(platform).run_embedded(|_| {});
+        let (weak, text, blocked, pending) = app.update(|cx| {
+            let weak = app.to_async();
+            let foreground = app.foreground_executor().as_ref();
+            let app_foreground = cx.foreground_executor().as_ref();
+            assert_eq!(foreground.session_id(), app_foreground.session_id());
+            assert!(std::sync::Arc::ptr_eq(
+                foreground.scheduler(),
+                app_foreground.scheduler()
+            ));
+            assert!(std::sync::Arc::ptr_eq(
+                app.background_executor().as_ref().scheduler(),
+                cx.background_executor().as_ref().scheduler()
+            ));
+            assert!(std::sync::Arc::ptr_eq(app.text_system(), cx.text_system()));
+            assert!(matches!(
+                weak.try_read(|_| ()),
+                Err(AppAccessError::Borrowed { .. })
+            ));
+            let text = std::sync::Arc::downgrade(app.text_system());
+            let blocked = weak.open_window::<Empty>(WindowOptions::default(), |_, _| {
+                panic!("conflicting borrow must not run a window builder")
+            });
+            let pending = cx.open_window::<Empty>(WindowOptions::default(), |_, _| {
+                panic!("released app must not run a queued window builder")
+            });
+            (weak, text, blocked, pending)
+        });
+        drop(app);
+        assert!(text.upgrade().is_none());
+        assert!(matches!(
+            blocked.await.unwrap_err().downcast_ref(),
+            Some(AppAccessError::Borrowed { .. })
+        ));
+        assert!(matches!(
+            weak.try_read(|_| ()),
+            Err(AppAccessError::Released)
+        ));
+        let request = weak.open_window::<Empty>(WindowOptions::default(), |_, _| {
+            panic!("released app must not run a new window builder")
+        });
+        for error in [request.await.unwrap_err(), pending.await.unwrap_err()] {
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(AppAccessError::Released)
+            ));
+        }
     }
 
     #[gpui::test]
@@ -3862,7 +3975,7 @@ mod test {
                 );
             })
         });
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let mut asynchronous = window.update(|window, cx| window.to_async(cx));
         let entity = asynchronous.insert_entity(reservation, |_| Created);
         assert_eq!(entity.entity_id(), id);
@@ -3899,7 +4012,7 @@ mod test {
 
     #[gpui::test]
     fn async_creation_only_falls_back_for_a_closed_window(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let mut asynchronous = window.update(|window, cx| window.to_async(cx));
         let child = asynchronous.new(|cx| cx.new(|_| ()));
         let child = child.read_with(&asynchronous, |child, _| child.clone());
@@ -3916,12 +4029,6 @@ mod test {
                 .with_window(entity.entity_id(), |_, _| ())
                 .is_none()
         );
-
-        cx.update(|cx| cx.quitting.set(true));
-        let attempted =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asynchronous.new(|_| ())));
-        cx.update(|cx| cx.quitting.set(false));
-        assert!(attempted.is_err());
     }
 
     #[gpui::test]
@@ -3939,12 +4046,13 @@ mod test {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let app = cx.application_handle();
+        let async_app = app.to_async();
         let first_line = line!() + 1;
         app.read(|_| {
             app.read(|_| {
-                assert!(app.cell.try_update(|_| ()).is_err());
+                assert!(app.try_update(|_| ()).is_err());
                 let attempted_line = line!() + 1;
-                let panic = catch_unwind(AssertUnwindSafe(|| app.update(|_| ())));
+                let panic = catch_unwind(AssertUnwindSafe(|| async_app.update(|_| ())));
                 let message = *panic
                     .expect_err("conflicting borrow")
                     .downcast::<String>()
@@ -3962,7 +4070,7 @@ mod test {
 
         let origin_line = line!() + 1;
         app.update(|_| {
-            assert!(app.cell.try_read(|_| ()).is_err());
+            assert!(app.try_read(|_| ()).is_err());
             let panic = catch_unwind(AssertUnwindSafe(|| app.read(|_| ())));
             let message = *panic
                 .expect_err("conflicting borrow")
@@ -3977,7 +4085,7 @@ mod test {
 
         let next_line = line!() + 1;
         app.read(|_| {
-            let error = app.cell.try_update(|_| ()).unwrap_err();
+            let error = app.try_update(|_| ()).unwrap_err();
             assert!(error.to_string().contains(&format!(
                 "shared borrow group began at {}:{next_line}:",
                 file!()

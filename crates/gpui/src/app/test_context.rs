@@ -12,40 +12,52 @@ use crate::{
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
 
-use std::{
-    cell::RefCell, future::Future, ops::Deref, path::PathBuf, rc::Rc, sync::Arc, time::Duration,
-};
+use std::{cell::RefCell, future::Future, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
-pub(super) fn start_test_app(
-    platform: Rc<dyn Platform>,
-    assets: Arc<dyn AssetSource>,
-) -> (ApplicationHandle, Arc<TextSystem>) {
-    let application = Application::with_platform(platform)
-        .with_shared_assets(assets)
-        .with_http_client(http_client::FakeHttpClient::with_404_response())
-        .with_quit_mode(crate::QuitMode::Explicit);
-    let text_system = application.text_system();
-    let handle = application.run_embedded(|_| {});
-    (handle, text_system)
+pub(super) struct TestRuntime<P> {
+    pub(super) app: ApplicationHandle,
+    pub(super) platform: Rc<P>,
 }
 
-fn quit_test_app(app: &ApplicationHandle) {
-    let executor = app.read(|cx| {
-        cx.quit();
-        cx.background_executor().clone()
-    });
-    executor.run_until_parked();
+impl<P: Platform + 'static> TestRuntime<P> {
+    pub(super) fn start(platform: Rc<P>, assets: Arc<dyn AssetSource>) -> Self {
+        let application = Application::with_platform(platform.clone())
+            .with_shared_assets(assets)
+            .with_http_client(http_client::FakeHttpClient::with_404_response())
+            .with_quit_mode(crate::QuitMode::Explicit);
+        Self {
+            platform,
+            app: application.run_embedded(|_| {}),
+        }
+    }
+}
+
+impl TestRuntime<TestPlatform> {
+    pub(super) fn simulated(
+        dispatcher: &TestDispatcher,
+        assets: Arc<dyn AssetSource>,
+        build_platform: impl FnOnce(ForegroundExecutor) -> Rc<TestPlatform>,
+    ) -> Self {
+        Self::start(build_platform(dispatcher.foreground_executor()), assets)
+    }
+}
+
+impl<P> TestRuntime<P> {
+    fn quit(&self) {
+        self.app.read(App::quit);
+        self.app.background_executor().run_until_parked();
+    }
 }
 
 /// Standalone harnesses have no test macro to drive teardown. Keep the app
 /// running until the last cloned context or window releases its owner.
 #[derive(derive_more::Deref)]
-pub(super) struct StandaloneApp(pub(super) ApplicationHandle);
+pub(super) struct StandaloneApp<P>(pub(super) TestRuntime<P>);
 
-impl Drop for StandaloneApp {
+impl<P> Drop for StandaloneApp<P> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
-            quit_test_app(&self.0);
+            self.0.quit();
         }
     }
 }
@@ -71,11 +83,9 @@ pub struct TestAppContext {
     pub foreground_executor: ForegroundExecutor,
     #[doc(hidden)]
     pub dispatcher: TestDispatcher,
-    test_platform: Rc<TestPlatform>,
-    text_system: Arc<TextSystem>,
+    runtime: Rc<TestRuntime<TestPlatform>>,
     fn_name: Option<&'static str>,
     on_quit: Rc<RefCell<Vec<Box<dyn FnOnce() + 'static>>>>,
-    app: ApplicationHandle,
 }
 
 impl AppContext for TestAppContext {
@@ -91,7 +101,7 @@ impl AppContext for TestAppContext {
 impl TestAppContext {
     /// The embedded application driven by this context.
     pub fn application_handle(&self) -> &ApplicationHandle {
-        &self.app
+        &self.runtime.app
     }
 
     /// Sets the raster decoder for subsequent loads without evicting cached images.
@@ -101,43 +111,43 @@ impl TestAppContext {
 
     /// Sets the runtime identity used by this test's application.
     pub fn set_platform_info(&mut self, platform_info: crate::PlatformInfo) {
-        self.test_platform.set_platform_info(platform_info);
+        self.test_platform().set_platform_info(platform_info);
     }
 
-    /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
+    /// Creates an app with its own foreground session on the given dispatcher's scheduler.
+    /// Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
-        let foreground_executor = dispatcher.new_session_executor();
-        let platform = TestPlatform::new(foreground_executor);
-        Self::build_with_platform(dispatcher, fn_name, platform)
+        Self::build_with_platform(&dispatcher, fn_name, TestPlatform::new)
     }
 
-    /// Creates a test context backed by the provided platform text system.
+    /// Creates an independent test app backed by the provided platform text system.
     pub fn build_with_text_system(
         dispatcher: TestDispatcher,
         fn_name: Option<&'static str>,
         platform_text_system: Arc<dyn PlatformTextSystem>,
     ) -> Self {
-        let foreground_executor = dispatcher.new_session_executor();
-        let platform = TestPlatform::with_text_system(foreground_executor, platform_text_system);
-        Self::build_with_platform(dispatcher, fn_name, platform)
+        Self::build_with_platform(&dispatcher, fn_name, |executor| {
+            TestPlatform::with_text_system(executor, platform_text_system)
+        })
     }
 
     fn build_with_platform(
-        dispatcher: TestDispatcher,
+        dispatcher: &TestDispatcher,
         fn_name: Option<&'static str>,
-        platform: Rc<TestPlatform>,
+        build_platform: impl FnOnce(ForegroundExecutor) -> Rc<TestPlatform>,
     ) -> Self {
-        let foreground_executor = platform.foreground_executor();
-        let background_executor = foreground_executor.background_executor();
-        let (app, text_system) = start_test_app(platform.clone(), Arc::new(()));
+        let dispatcher = dispatcher.new_session();
+        let runtime = Rc::new(TestRuntime::simulated(
+            &dispatcher,
+            Arc::new(()),
+            build_platform,
+        ));
 
         Self {
-            app,
-            background_executor,
-            foreground_executor,
+            background_executor: runtime.app.background_executor().clone(),
+            foreground_executor: runtime.app.foreground_executor().clone(),
             dispatcher,
-            test_platform: platform,
-            text_system,
+            runtime,
             fn_name,
             on_quit: Rc::new(RefCell::new(Vec::default())),
         }
@@ -161,27 +171,27 @@ impl TestAppContext {
 
     /// Checks whether there have been any new path prompts received by the platform.
     pub fn did_prompt_for_new_path(&self) -> bool {
-        self.test_platform.did_prompt_for_new_path()
+        self.test_platform().did_prompt_for_new_path()
     }
 
     /// Returns the number of active idle sleep prevention tokens.
     pub fn active_idle_sleep_preventions(&self) -> usize {
-        self.test_platform.active_idle_sleep_preventions()
+        self.test_platform().active_idle_sleep_preventions()
     }
 
     /// Sets the delay for subsequent idle sleep prevention acquisitions.
     pub fn set_idle_sleep_prevention_delay(&self, delay: Duration) {
-        self.test_platform.set_idle_sleep_prevention_delay(delay);
+        self.test_platform().set_idle_sleep_prevention_delay(delay);
     }
 
     /// Makes subsequent idle sleep prevention acquisitions fail or succeed.
     pub fn set_idle_sleep_prevention_fails(&self, fails: bool) {
-        self.test_platform.set_idle_sleep_prevention_fails(fails);
+        self.test_platform().set_idle_sleep_prevention_fails(fails);
     }
 
-    /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
+    /// Creates a separate app with its own foreground session on the same scheduler.
     pub fn new_app(&self) -> TestAppContext {
-        Self::build(self.dispatcher.clone(), self.fn_name)
+        Self::build_with_platform(&self.dispatcher, self.fn_name, TestPlatform::new)
     }
 
     /// Runs test cleanup callbacks, then shuts down the app. Both `#[gpui::test]`
@@ -190,7 +200,7 @@ impl TestAppContext {
         for cleanup in self.on_quit.take() {
             cleanup();
         }
-        quit_test_app(&self.app);
+        self.runtime.quit();
     }
 
     /// Register cleanup to run when the test ends.
@@ -216,12 +226,12 @@ impl TestAppContext {
 
     /// Gives you an `&mut App` for the duration of the closure
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        self.app.update(f)
+        self.application_handle().update(f)
     }
 
     /// Gives you an `&App` for the duration of the closure
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        self.app.read(f)
+        self.application_handle().read(f)
     }
 
     /// Opens a window sized to the simulated display.
@@ -232,7 +242,7 @@ impl TestAppContext {
     {
         // Some tests rely on the window size matching the bounds of the test display
         let bounds = self.read(|cx| Bounds::maximized(None, cx));
-        self.app
+        self.application_handle()
             .open_window(test_window_options(bounds), |window, cx| {
                 cx.new(|cx| build_window(window, cx))
             })
@@ -252,7 +262,7 @@ impl TestAppContext {
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
         V: 'static + Render,
     {
-        self.app
+        self.application_handle()
             .open_window(
                 test_window_options(Bounds {
                     origin: Point::default(),
@@ -263,48 +273,42 @@ impl TestAppContext {
             .unwrap()
     }
 
-    /// Adds a new window with no content.
-    pub fn add_empty_window(&mut self) -> &mut VisualTestContext {
+    /// Adds a new window with no content and returns its visual test context.
+    pub fn add_empty_window(&mut self) -> VisualTestContext {
         let window = self.add_window(|_, _| Empty);
-        let cx = VisualTestContext::from_window(*window.deref(), self).into_mut();
+        let cx = VisualTestContext::from_window(window.into(), self);
         cx.run_until_parked();
         cx
     }
 
-    /// Adds a new window, and returns its root view and a `VisualTestContext` which can be used
-    /// as a `Window` and `App` for the rest of the test. Typically you would shadow this context with
-    /// the returned one. `let (view, cx) = cx.add_window_view(...);`
-    pub fn add_window_view<F, V>(
-        &mut self,
-        build_root_view: F,
-    ) -> (Entity<V>, &mut VisualTestContext)
+    /// Adds a new window and returns its root view and an owned visual test context.
+    /// Bind the context as `mut` to update the window or simulate input.
+    pub fn add_window_view<F, V>(&mut self, build_root_view: F) -> (Entity<V>, VisualTestContext)
     where
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
         V: 'static + Render,
     {
         let window = self.add_window(build_root_view);
-        let view = window.root(self).unwrap();
-        let cx = VisualTestContext::from_window(*window.deref(), self).into_mut();
+        let view = window.entity(self).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), self);
         cx.run_until_parked();
-
-        // it might be nice to try and cleanup these at the end of each test.
         (view, cx)
     }
 
     /// returns the TextSystem
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        self.runtime.app.text_system()
     }
 
     /// Simulates writing to the platform clipboard
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.test_platform.write_to_clipboard(item)
+        self.test_platform().write_to_clipboard(item)
     }
 
     /// Simulates reading from the platform clipboard.
     /// This will return the most recent value from `write_to_clipboard`.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.test_platform.read_from_clipboard()
+        self.test_platform().read_from_clipboard()
     }
 
     /// Simulates choosing a File in the platform's "Open" dialog.
@@ -312,7 +316,8 @@ impl TestAppContext {
         &self,
         select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
     ) {
-        self.test_platform.simulate_new_path_selection(select_path);
+        self.test_platform()
+            .simulate_new_path_selection(select_path);
     }
 
     /// Simulates responding to a `prompt_for_paths` ("Open") dialog.
@@ -320,64 +325,64 @@ impl TestAppContext {
         &self,
         select_paths: impl FnOnce(&crate::PathPromptOptions) -> Option<Vec<std::path::PathBuf>>,
     ) {
-        self.test_platform
+        self.test_platform()
             .simulate_path_prompt_response(select_paths);
     }
 
     /// Returns true if there's a path selection dialog pending.
     pub fn did_prompt_for_paths(&self) -> bool {
-        self.test_platform.did_prompt_for_paths()
+        self.test_platform().did_prompt_for_paths()
     }
 
     /// Simulates clicking a button in an platform-level alert dialog.
     #[track_caller]
     pub fn simulate_prompt_answer(&self, button: &str) {
-        self.test_platform.simulate_prompt_answer(button);
+        self.test_platform().simulate_prompt_answer(button);
     }
 
     /// Returns true if there's an alert dialog open.
     pub fn has_pending_prompt(&self) -> bool {
-        self.test_platform.has_pending_prompt()
+        self.test_platform().has_pending_prompt()
     }
 
     /// Returns true if there's an alert dialog open.
     pub fn pending_prompt(&self) -> Option<(String, String)> {
-        self.test_platform.pending_prompt()
+        self.test_platform().pending_prompt()
     }
 
     /// Returns the last URL opened via `cx.open_url()`.
     pub fn opened_url(&self) -> Option<String> {
-        self.test_platform.opened_url()
+        self.test_platform().opened_url()
     }
 
     /// The path that was opened with cx.open_with_system() during this test.
     pub fn opened_path(&self) -> Option<PathBuf> {
-        self.test_platform.opened_path()
+        self.test_platform().opened_path()
     }
 
     /// Returns the application identity configured during this test.
     pub fn app_identity(&self) -> Option<(SharedString, SharedString)> {
-        self.test_platform.app_identity()
+        self.test_platform().app_identity()
     }
 
     /// Returns all system notifications shown during this test, in order.
     pub fn shown_system_notifications(&self) -> Vec<SystemNotification> {
-        self.test_platform.shown_system_notifications()
+        self.test_platform().shown_system_notifications()
     }
 
     /// Returns the system notifications currently delivered by the test platform.
     pub fn delivered_system_notifications(&self) -> Vec<SystemNotification> {
-        self.test_platform.delivered_system_notifications()
+        self.test_platform().delivered_system_notifications()
     }
 
     /// Returns the tags of all system notifications dismissed during this test, in order.
     pub fn dismissed_system_notifications(&self) -> Vec<SharedString> {
-        self.test_platform.dismissed_system_notifications()
+        self.test_platform().dismissed_system_notifications()
     }
 
     /// Simulates the user activating a system notification.
     pub fn simulate_system_notification_response(&self, response: SystemNotificationResponse) {
-        self.test_platform
+        self.test_platform()
             .simulate_system_notification_response(response);
     }
 
@@ -412,18 +417,17 @@ impl TestAppContext {
         display_id: DisplayId,
         refresh_interval: Option<std::time::Duration>,
     ) {
-        self.test_platform
+        self.test_platform()
             .simulate_display_added(display_id, refresh_interval);
     }
 
-    #[cfg(test)]
     pub(crate) fn test_platform(&self) -> &TestPlatform {
-        &self.test_platform
+        &self.runtime.platform
     }
 
     /// Simulates disconnecting a display.
     pub fn simulate_display_removed(&self, display_id: DisplayId) {
-        self.test_platform.simulate_display_removed(display_id);
+        self.test_platform().simulate_display_removed(display_id);
     }
 
     /// Simulates a connected display changing its refresh interval.
@@ -432,7 +436,7 @@ impl TestAppContext {
         display_id: DisplayId,
         refresh_interval: Option<std::time::Duration>,
     ) {
-        self.test_platform
+        self.test_platform()
             .simulate_display_refresh_interval_change(display_id, refresh_interval);
     }
 
@@ -458,7 +462,7 @@ impl TestAppContext {
 
     /// Receives the executable path and arguments from the next restart request.
     pub fn expect_restart(&self) -> oneshot::Receiver<(Option<PathBuf>, Vec<std::ffi::OsString>)> {
-        self.test_platform.expect_restart()
+        self.test_platform().expect_restart()
     }
 
     /// Returns all windows open in the test.
@@ -495,7 +499,7 @@ impl TestAppContext {
     /// runs the given closure with a reference to the global
     /// panics if `has_global` would return false.
     pub fn read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> R {
-        self.app.read_global(read)
+        self.application_handle().read_global(read)
     }
 
     /// runs the given closure with a reference to the global (if set)
@@ -516,14 +520,14 @@ impl TestAppContext {
     /// Returns an `AsyncApp` which can be used to run tasks that expect to be on a background
     /// thread on the current thread in tests.
     pub fn to_async(&self) -> AsyncApp {
-        self.app.to_async()
+        self.application_handle().to_async()
     }
 
     /// Drain ready tasks, deliver one scheduled frame per window, then drain
     /// tasks started by those frames. Follow-up frames wait for the next call.
     /// Use `cx.executor().run_until_parked()` to drain tasks without a display tick.
     pub fn run_until_parked(&self) {
-        self.test_platform.run_until_parked();
+        self.test_platform().run_until_parked();
     }
 
     /// Simulate dispatching an action to the currently focused node in the window.
@@ -582,7 +586,9 @@ impl TestAppContext {
 
     /// Returns the `TestWindow` backing the given handle.
     pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
-        self.test_platform.window(window).expect("window not found")
+        self.test_platform()
+            .window(window)
+            .expect("window not found")
     }
 
     /// Returns a stream of notifications whenever the Entity is updated.
@@ -666,13 +672,12 @@ impl TestAppContext {
 use derive_more::{Deref, DerefMut};
 
 use super::{Context, Entity};
+/// An owned handle to a test window and its shared [`TestAppContext`].
 #[derive(Deref, DerefMut, Clone)]
-/// A VisualTestContext is the test-equivalent of a `Window` and `App`. It allows you to
-/// run window-specific test code. It can be dereferenced to a `TextAppContext`.
 pub struct VisualTestContext {
     #[deref]
     #[deref_mut]
-    /// cx is the original TestAppContext (you can more easily access this using Deref)
+    /// The application context shared by the test's windows.
     pub cx: TestAppContext,
     window: AnyWindowHandle,
 }
@@ -864,14 +869,14 @@ impl VisualTestContext {
     /// Deliver a pending frame before platform input so hit testing uses the
     /// latest layout. Drain ready work and a display tick after dispatch.
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        self.test_platform
+        self.test_platform()
             .simulate_event(self.window, event.to_platform_input());
     }
 
     /// Simulates the user blurring the window.
     pub fn deactivate_window(&mut self) {
-        if Some(self.window) == self.test_platform.active_window() {
-            self.test_platform.set_active_window(None)
+        if Some(self.window) == self.test_platform().active_window() {
+            self.test_platform().set_active_window(None)
         }
         self.run_until_parked();
     }
@@ -880,22 +885,6 @@ impl VisualTestContext {
     /// Returns true if the window was closed.
     pub fn simulate_close(&mut self) -> bool {
         self.test_window(self.window).simulate_should_close()
-    }
-
-    /// Get an &mut VisualTestContext (which is mostly what you need to pass to other methods).
-    /// This method internally retains the VisualTestContext until the end of the test.
-    pub fn into_mut(self) -> &'static mut Self {
-        let ptr = Box::into_raw(Box::new(self));
-        // safety: on_quit will be called after the test has finished.
-        // the executor will ensure that all tasks related to the test have stopped.
-        // so there is no way for cx to be accessed after on_quit is called.
-        // todo: This is unsound under stacked borrows (also tree borrows probably?)
-        // the mutable reference invalidates `ptr` which is later used in the closure
-        let cx = unsafe { &mut *ptr };
-        cx.on_quit(move || unsafe {
-            drop(Box::from_raw(ptr));
-        });
-        cx
     }
 }
 
@@ -942,13 +931,36 @@ impl WindowContext for VisualTestContext {
 mod tests {
     use crate::TestBackgroundExecutorExt as _;
     use crate::{
-        App, PathPromptOptions, SystemNotification, SystemNotificationAction,
-        SystemNotificationResponse, TestAppContext,
+        App, Empty, PathPromptOptions, SystemNotification, SystemNotificationAction,
+        SystemNotificationResponse, TestAppContext, VisualTestContext, WindowContext as _,
     };
     use std::cell::{Cell, RefCell};
     use std::mem::DropGuard;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    #[gpui::test]
+    fn window_helpers_return_owned_contexts_and_pump_frames(cx: &mut TestAppContext) {
+        let frame_window = Rc::new(Cell::new(None));
+        let (root, mut first): (_, VisualTestContext) = cx.add_window_view(|window, _| {
+            let frame_window = frame_window.clone();
+            window.on_next_frame(move |window, _| frame_window.set(Some(window.window_handle())));
+            Empty
+        });
+        let first_id = first.window_handle();
+        assert_eq!(frame_window.take(), Some(first_id));
+        first.update(|window, _| {
+            assert_eq!(window.root::<Empty>().unwrap().unwrap(), root);
+            let frame_window = frame_window.clone();
+            window.on_next_frame(move |window, _| frame_window.set(Some(window.window_handle())));
+        });
+
+        let mut second: VisualTestContext = cx.add_empty_window();
+        assert_eq!(frame_window.get(), Some(first_id));
+        assert_ne!(second.window_handle(), first_id);
+        drop(first);
+        second.update(|window, _| assert!(window.root::<Empty>().flatten().is_some()));
+    }
 
     fn expect_shutdown(app: &App, check_cleanup: impl Fn() + 'static) {
         let completed = Rc::new(DropGuard::new(Cell::new(false), |completed| {
@@ -1019,6 +1031,38 @@ mod tests {
     #[gpui::test]
     async fn test_context_runs_shutdown(cx: &mut TestAppContext) {
         expect_test_shutdown(cx);
+    }
+
+    #[gpui::test]
+    fn cloned_context_keeps_its_session(cx: &mut TestAppContext) {
+        let mut clone = cx.clone();
+        assert_eq!(clone.dispatcher.session_id(), cx.dispatcher.session_id());
+        assert_eq!(
+            cx.foreground_executor().as_ref().session_id(),
+            cx.dispatcher.session_id(),
+        );
+        cx.read(|app| clone.read(|cloned_app| assert!(std::ptr::eq(app, cloned_app))));
+        expect_test_shutdown(&mut clone);
+        drop(clone);
+    }
+
+    #[gpui::test]
+    fn test_contexts_get_distinct_sessions(cx: &mut TestAppContext, other: &mut TestAppContext) {
+        let new_app = cx.new_app();
+        assert_ne!(other.dispatcher.session_id(), cx.dispatcher.session_id());
+        assert_ne!(new_app.dispatcher.session_id(), cx.dispatcher.session_id());
+        assert_ne!(
+            new_app.dispatcher.session_id(),
+            other.dispatcher.session_id()
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            new_app.dispatcher.scheduler(),
+            cx.dispatcher.scheduler(),
+        ));
+        cx.read(|app| new_app.read(|new_app| assert!(!std::ptr::eq(app, new_app))));
+        let window = other.add_window(|_, _| crate::Empty);
+        new_app.quit();
+        assert_eq!(other.windows(), vec![window.into()]);
     }
 
     #[test]
@@ -1140,7 +1184,7 @@ mod tests {
 
     #[gpui::test]
     fn embedded_updates_flush_effects_and_reject_nested_windows(cx: &mut TestAppContext) {
-        let app = cx.app.clone();
+        let app = cx.application_handle().clone();
         let flushed = Rc::new(Cell::new(false));
         app.update(|cx| {
             let completed = flushed.clone();
@@ -1161,6 +1205,7 @@ mod tests {
     fn standalone_test_app_quits_after_its_last_window_handle_drops() {
         let mut app = crate::TestApp::new();
         let window = app.open_window(|_, _| crate::Empty);
+        let last_window = window.clone();
         let completed = Rc::new(Cell::new(false));
         app.read(|cx| {
             let completed = completed.clone();
@@ -1173,6 +1218,8 @@ mod tests {
         drop(app);
         assert!(!completed.get());
         drop(window);
+        assert!(!completed.get());
+        drop(last_window);
         assert!(completed.get());
     }
 
@@ -1253,7 +1300,7 @@ mod tests {
         impl crate::Global for LifecycleObserved {}
 
         let mut callback = cx
-            .test_platform
+            .test_platform()
             .app_lifecycle_callback
             .borrow_mut()
             .take()
@@ -1288,7 +1335,7 @@ mod tests {
             })
         });
         let mut callback = cx
-            .test_platform
+            .test_platform()
             .memory_warning_callback
             .borrow_mut()
             .take()

@@ -34,10 +34,15 @@ and `read_with` reads the result. The test emits `CounterEvent` in a second
 update. The subscriber registered by `Counter::new` changes the count to `999`
 after the update closure returns, before the next assertion.
 
-Use `VisualTestContext` to test window behavior or rendered elements. Call
-`VisualTestContext::from_window(window.into(), cx)` with the window opened
-in the test. The visual context's `update` method gives you both `&mut Window`
-and `&mut App`.
+Use `VisualTestContext` to test window behavior or rendered elements.
+`cx.add_empty_window()` returns an owned visual context, and
+`cx.add_window_view(...)` returns the root entity and an owned visual context.
+Bind the visual context as `mut` for window updates and simulated input, and
+pass `&mut cx` to helpers that need to update the context.
+
+If you already have a window, use
+`VisualTestContext::from_window(window.into(), cx)`. The visual context's
+`update` method gives you both `&mut Window` and `&mut App`.
 
 ## Simulate input {#simulate-input}
 

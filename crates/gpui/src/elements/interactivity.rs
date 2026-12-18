@@ -4121,7 +4121,7 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
         let listeners = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             window.rendered_frame.records.count_mouse_listeners()
@@ -4719,7 +4719,7 @@ mod tests {
         #[strategy = 1..120u16] viewport: u16,
         target: proptest::sample::Index,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let list = UniformListScrollHandle::new();
         let uniform = list.0.borrow().base_handle.clone();
         let column = ScrollColumn {
@@ -4776,7 +4776,7 @@ mod tests {
         #[strategy = 0..5u16] padding: u16,
         #[strategy = 0..500u16] offset: u16,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let heights = heights
             .into_iter()
             .map(|h| px(f32::from(h)))
@@ -4805,7 +4805,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_skips_rows_outside_the_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             origin: point(px(7.), px(31.)),
             height: px(20.),
@@ -4829,7 +4829,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_ignores_collapsed_rows_inside_gaps(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(23.),
             padding: px(2.),
@@ -4847,7 +4847,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_reveals_or_aligns_and_clamps_after_removal(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(40.),
             ..Default::default()
@@ -4922,7 +4922,7 @@ mod tests {
         let anchor = ScrollAnchor::for_handle(inner.clone());
         let target = Rc::new(Cell::new(px(0.)));
         inner.set_offset(point(px(0.), px(-20.4)));
-        let (_, cx) = cx.add_window_view(|_, _| Nested {
+        let (_, mut cx) = cx.add_window_view(|_, _| Nested {
             outer: outer.clone(),
             inner: inner.clone(),
             anchor: anchor.clone(),
@@ -4948,7 +4948,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_aligns_oversized_child_to_top_left(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         let origin = point(px(7.), px(11.));
         handle.scroll_to_item(0);
@@ -5944,7 +5944,7 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| {
             TrackedTabOrder([
                 cx.focus_handle().tab_index(2).tab_stop(true),
                 cx.focus_handle().tab_index(1).tab_stop(false),
@@ -5973,7 +5973,7 @@ mod tests {
     fn test_fractional_padding_does_not_make_a_fitting_container_scrollable(
         cx: &mut TestAppContext,
     ) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         // 4.25px of padding snaps to 4px in layout, so a 42px child fits exactly.
         cx.draw(Point::default(), size(px(100.), px(50.)), |_, cx| {
@@ -6039,19 +6039,19 @@ mod tests {
             (5, -500., px(-100.), &[px(-100.)]),
             (5, -30., px(-30.), &[px(-30.)]),
         ] {
-            let (strip, cx) = cx.add_window_view(|_, _| ScrollStrip {
+            let (strip, mut cx) = cx.add_window_view(|_, _| ScrollStrip {
                 handle: ScrollHandle::new(),
                 item_count,
                 rendered_offsets: Vec::new(),
             });
             let mut scroll = |delta_x, rendered: &[Pixels]| {
-                let before = strip.read_with(cx, |strip, _| strip.rendered_offsets.len());
+                let before = strip.read_with(&cx, |strip, _| strip.rendered_offsets.len());
                 cx.simulate_event(ScrollEvent {
                     position: point(px(50.), px(10.)),
                     delta: ScrollDelta::Pixels(point(px(delta_x), px(0.))),
                     ..Default::default()
                 });
-                strip.read_with(cx, |strip, _| {
+                strip.read_with(&cx, |strip, _| {
                     assert_eq!(
                         &strip.rendered_offsets[before..],
                         rendered,
@@ -6097,7 +6097,7 @@ mod tests {
     #[gpui::test]
     fn scroll_routes_input_to_enabled_axes(cx: &mut TestAppContext) {
         let mut check = |build, cases: &[(ScrollDelta, Point<f32>)]| {
-            let (_, cx) = cx.add_window_view(|_, _| ScrollViewport { build });
+            let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport { build });
             let mut origin = cx.debug_bounds("content").unwrap().origin;
             for &(delta, expected) in cases {
                 let next = scroll_content(cx, delta, TouchPhase::Started);
@@ -6168,7 +6168,7 @@ mod tests {
     fn scroll_axis_lock_survives_redraws_until_direction_changes_or_gesture_ends(
         cx: &mut TestAppContext,
     ) {
-        let (_, cx) = cx.add_window_view(|_, _| ScrollViewport {
+        let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport {
             build: || {
                 let mut viewport = div().id("both").overflow_scroll().restrict_scroll_to_axis();
                 viewport.style().allow_concurrent_scroll = Some(true);
@@ -6218,7 +6218,7 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| Nested);
+        let (_, ref mut cx) = cx.add_window_view(|_, _| Nested);
         for (delta, outer, inner) in [(-20., -20., -20.), (-10., -30., -20.), (10., -20., -10.)] {
             let content = scroll_content(
                 cx,
@@ -6262,7 +6262,7 @@ mod tests {
             (point(-250., -250.), point(0., 0.), point(-250., -250.)),
         ] {
             let handle = ScrollHandle::new();
-            let (view, cx) = cx.add_window_view(|_, _| Viewport {
+            let (view, ref mut cx) = cx.add_window_view(|_, _| Viewport {
                 handle: handle.clone(),
                 content_size: px(200.),
             });

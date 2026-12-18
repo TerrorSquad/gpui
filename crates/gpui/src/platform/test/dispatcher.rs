@@ -6,7 +6,9 @@ use std::{sync::Arc, time::Duration};
 ///
 /// This implementation delegates task scheduling to the gpui_scheduler crate's `TestScheduler`.
 /// Access the scheduler directly via `scheduler()` for clock, rng, and parking control.
+/// Clones use the same foreground session.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct TestDispatcher {
     session_id: SessionId,
     scheduler: Arc<TestScheduler>,
@@ -43,6 +45,11 @@ impl TestDispatcher {
     /// Bind an executor to this session.
     pub fn foreground_executor(&self) -> ForegroundExecutor {
         LocalExecutor::for_session(self.scheduler.clone(), self.session_id).into()
+    }
+
+    /// Create a dispatcher for an independent foreground session on this scheduler.
+    pub fn new_session(&self) -> Self {
+        Self::from_scheduler(self.scheduler.clone())
     }
 
     /// Create an independent foreground session on the same scheduler.
@@ -95,11 +102,5 @@ impl TestDispatcher {
     /// Returns the overridden CPU count, or `None` if no override is set.
     pub fn num_cpus_override(&self) -> Option<usize> {
         self.scheduler.num_cpus_override()
-    }
-}
-
-impl Clone for TestDispatcher {
-    fn clone(&self) -> Self {
-        Self::from_scheduler(self.scheduler.clone())
     }
 }

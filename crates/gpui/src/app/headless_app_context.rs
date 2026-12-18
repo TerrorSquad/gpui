@@ -11,12 +11,13 @@
 use crate::{
     AnyView, AnyWindowHandle, App, AppContext, AssetSource, BackgroundExecutor, Bounds, Entity,
     ForegroundExecutor, Pixels, PlatformHeadlessRenderer, PlatformTextSystem, Render, Size,
-    TestDispatcher, TextSystem, Window, WindowHandle, WindowOptions,
-    app::test_context::{StandaloneApp, start_test_app, test_window_options},
+    TestBackgroundExecutorExt as _, TestDispatcher, TextSystem, Window, WindowHandle,
+    WindowOptions,
+    app::test_context::{StandaloneApp, TestRuntime, test_window_options},
     platform::TestPlatform,
 };
 use anyhow::Result;
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// A cross-platform headless app context for tests that need real text shaping.
 ///
@@ -35,14 +36,11 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 /// );
 /// ```
 pub struct HeadlessAppContext {
-    app: Rc<StandaloneApp>,
+    runtime: StandaloneApp<TestPlatform>,
     /// The background executor for running async tasks.
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread.
     pub foreground_executor: ForegroundExecutor,
-    dispatcher: TestDispatcher,
-    platform: Rc<TestPlatform>,
-    text_system: Arc<TextSystem>,
 }
 
 impl HeadlessAppContext {
@@ -72,26 +70,18 @@ impl HeadlessAppContext {
             .unwrap_or(0);
 
         let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = dispatcher.new_session_executor();
-        let background_executor = foreground_executor.background_executor();
-
-        let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =
-            Box::new(renderer_factory);
-        let platform = TestPlatform::with_platform(
-            foreground_executor.clone(),
-            platform_text_system,
-            Some(renderer_factory),
-        );
-
-        let (app, text_system) = start_test_app(platform.clone(), asset_source);
+        let runtime = TestRuntime::simulated(&dispatcher, asset_source, |executor| {
+            TestPlatform::with_platform(
+                executor,
+                platform_text_system,
+                Some(Box::new(renderer_factory)),
+            )
+        });
 
         Self {
-            app: Rc::new(StandaloneApp(app)),
-            background_executor,
-            foreground_executor,
-            dispatcher,
-            platform,
-            text_system,
+            background_executor: runtime.app.background_executor().clone(),
+            foreground_executor: runtime.app.foreground_executor().clone(),
+            runtime: StandaloneApp(runtime),
         }
     }
 
@@ -108,7 +98,7 @@ impl HeadlessAppContext {
             size,
         };
 
-        self.app.open_window(
+        self.runtime.app.open_window(
             WindowOptions {
                 focus: false,
                 show: false,
@@ -120,7 +110,7 @@ impl HeadlessAppContext {
 
     /// Drain ready tasks and deliver one display tick without advancing time.
     pub fn run_until_parked(&self) {
-        self.platform.run_until_parked();
+        self.runtime.platform.run_until_parked();
     }
 
     /// Simulates the window moving to a display with a different scale factor.
@@ -129,7 +119,8 @@ impl HeadlessAppContext {
         window: AnyWindowHandle,
         scale_factor: f32,
     ) {
-        self.platform
+        self.runtime
+            .platform
             .window(window)
             .expect("window not found")
             .simulate_scale_factor_change(scale_factor);
@@ -137,22 +128,25 @@ impl HeadlessAppContext {
 
     /// Advances the simulated clock.
     pub fn advance_clock(&self, duration: Duration) {
-        self.dispatcher.advance_clock(duration);
+        self.runtime
+            .app
+            .background_executor()
+            .advance_clock(duration);
     }
 
     /// Enables parking mode, allowing blocking on real I/O (e.g., async asset loading).
     pub fn allow_parking(&self) {
-        self.dispatcher.allow_parking();
+        self.runtime.app.background_executor().allow_parking();
     }
 
     /// Disables parking mode, returning to deterministic test execution.
     pub fn forbid_parking(&self) {
-        self.dispatcher.forbid_parking();
+        self.runtime.app.background_executor().forbid_parking();
     }
 
     /// Updates app state.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        self.app.update(f)
+        self.runtime.app.update(f)
     }
 
     /// Updates a window. Call [`Self::run_until_parked`] to deliver a scheduled frame.
@@ -169,7 +163,7 @@ impl HeadlessAppContext {
     /// Requires that the context was created with a renderer factory that
     /// returns `Some` via [`HeadlessAppContext::with_platform`].
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
-        if let Some(window) = self.platform.window(window) {
+        if let Some(window) = self.runtime.platform.window(window) {
             window.simulate_scheduled_frame();
         }
         self.update_window(window, |_, window, _| window.render_to_image())?
@@ -177,7 +171,7 @@ impl HeadlessAppContext {
 
     /// Returns the text system.
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        self.runtime.app.text_system()
     }
 
     /// Returns the background executor.
@@ -193,10 +187,62 @@ impl HeadlessAppContext {
 
 impl AppContext for HeadlessAppContext {
     fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
-        self.app.read(read)
+        self.runtime.app.read(read)
     }
 
     fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
-        self.app.update(update)
+        self.runtime.app.update(update)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Empty, NoopTextSystem, Platform as _, px, size};
+    use std::{cell::Cell, rc::Rc};
+
+    #[test]
+    fn headless_uses_supplied_resources_and_pumps_explicitly() {
+        let assets: Arc<dyn AssetSource> = Arc::new(());
+        let text: Arc<dyn PlatformTextSystem> = Arc::new(NoopTextSystem);
+        let renderer_requests = Rc::new(Cell::new(0));
+        let mut cx = HeadlessAppContext::with_platform(text.clone(), assets.clone(), {
+            let renderer_requests = renderer_requests.clone();
+            move || {
+                renderer_requests.set(renderer_requests.get() + 1);
+                Ok(None)
+            }
+        });
+
+        assert!(Arc::ptr_eq(&text, &cx.runtime.platform.text_system()));
+        cx.read_app(|app| {
+            assert!(Arc::ptr_eq(&assets, app.asset_source()));
+            assert!(Arc::ptr_eq(cx.text_system(), app.text_system()));
+        });
+        assert_eq!(renderer_requests.get(), 0);
+        cx.open_window(size(px(100.), px(100.)), |_, app| app.new(|_| Empty))
+            .unwrap();
+        assert_eq!(renderer_requests.get(), 1);
+
+        let polled = Rc::new(Cell::new(false));
+        let quit = Rc::new(Cell::new(false));
+        cx.update(|app| {
+            let polled = polled.clone();
+            app.foreground_executor()
+                .spawn(async move { polled.set(true) })
+                .detach();
+            let quit = quit.clone();
+            app.on_app_quit(move |_| {
+                let quit = quit.clone();
+                async move { quit.set(true) }
+            })
+            .detach();
+        });
+        assert!(!polled.get());
+        cx.run_until_parked();
+        assert!(polled.get());
+        assert!(!quit.get());
+        drop(cx);
+        assert!(quit.get());
     }
 }

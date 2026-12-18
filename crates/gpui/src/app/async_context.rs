@@ -1,7 +1,8 @@
 use crate::{
-    AnyView, AnyWindowHandle, App, AppAccessError, AppCell, AppContext, BackgroundExecutor, Entity,
-    EntityId, EventEmitter, ForegroundExecutor, Global, GlobalContext, PromptButton, PromptLevel,
-    Render, Result, Subscription, Task, Window, WindowContext, WindowHandle,
+    AnyView, AnyWindowHandle, App, AppAccessError, AppCell, AppContext, ApplicationHandle,
+    BackgroundExecutor, Entity, EntityId, EventEmitter, ForegroundExecutor, Global, GlobalContext,
+    PromptButton, PromptLevel, Render, Result, Subscription, Task, Window, WindowContext,
+    WindowHandle,
 };
 use anyhow::Context as _;
 use derive_more::{Deref, DerefMut};
@@ -18,40 +19,45 @@ use super::{Context, WeakEntity};
 /// the application may have been released, be shutting down, or already be borrowed.
 #[derive(Clone)]
 pub struct AsyncApp {
-    pub(crate) app: Weak<AppCell>,
+    app: Weak<AppCell>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
 }
 
 impl AsyncApp {
-    fn app(&self) -> std::rc::Rc<AppCell> {
-        self.app
-            .upgrade()
-            .expect("app was released before async operation completed")
+    pub(super) fn new(
+        app: Weak<AppCell>,
+        foreground_executor: ForegroundExecutor,
+        background_executor: BackgroundExecutor,
+    ) -> Self {
+        Self {
+            app,
+            foreground_executor,
+            background_executor,
+        }
+    }
+
+    fn upgrade(&self) -> Result<ApplicationHandle, AppAccessError> {
+        let cell = self.app.upgrade().ok_or(AppAccessError::Released)?;
+        Ok(ApplicationHandle { cell })
     }
 
     /// Reads without flushing effects. The closure runs only if the app is available.
     #[track_caller]
     pub fn try_read<R>(&self, read: impl FnOnce(&App) -> R) -> Result<R, AppAccessError> {
-        self.app
-            .upgrade()
-            .ok_or(AppAccessError::Released)?
-            .try_read(read)
+        self.upgrade()?.try_read(read)
     }
 
     /// Updates and flushes effects. The closure runs only if the app is available.
     #[track_caller]
     pub fn try_update<R>(&self, update: impl FnOnce(&mut App) -> R) -> Result<R, AppAccessError> {
-        self.app
-            .upgrade()
-            .ok_or(AppAccessError::Released)?
-            .try_update(update)
+        self.upgrade()?.try_update(update)
     }
 }
 
 impl AppContext for AsyncApp {
     fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
-        self.app().read(read)
+        self.try_read(read).unwrap()
     }
 
     fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
@@ -118,10 +124,11 @@ impl AsyncApp {
     }
 
     /// Invoke the given function in the context of the app, then flush any effects produced during its invocation.
+    /// Panics if the app was released, is waiting for quit futures, or is already borrowed.
     #[track_caller]
     #[inline(always)]
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        self.app().update(f)
+        self.try_update(f).unwrap()
     }
 
     /// Arrange for the given callback to be invoked whenever the given entity emits an event of a given type.
@@ -139,6 +146,9 @@ impl AsyncApp {
     }
 
     /// Open a window with the given options based on the root view returned by the given function.
+    /// If the app is unavailable, the returned task fails with an error
+    /// that can be downcast to [`AppAccessError`].
+    #[track_caller]
     pub fn open_window<V>(
         &self,
         options: crate::WindowOptions,
@@ -147,7 +157,8 @@ impl AsyncApp {
     where
         V: 'static + Render,
     {
-        self.update(|cx| cx.open_window(options, build_root_view))
+        self.try_update(|cx| cx.open_window(options, build_root_view))
+            .unwrap_or_else(|error| Task::ready(Err(error.into())))
     }
 
     /// Schedule a future to be polled in the foreground.
@@ -186,11 +197,12 @@ impl AsyncApp {
 
     /// Reads the global state of the specified type, passing it to the given callback.
     /// A default value is assigned if a global of this type has not yet been assigned.
+    #[track_caller]
     pub fn read_default_global<G: Global + Default, R>(
         &self,
         read: impl FnOnce(&G, &App) -> R,
     ) -> R {
-        let app = self.app();
+        let app = self.upgrade().unwrap();
         app.update(|cx| {
             cx.default_global::<G>();
         });

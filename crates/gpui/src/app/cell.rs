@@ -7,11 +7,12 @@ use std::{
     rc::Rc,
 };
 
+use super::AppResources;
+
 /// External access to the application. Only shutdown manages its own effects.
 pub(crate) struct AppCell {
     app: RefCell<App>,
-    // Shutdown drives futures while holding the exclusive application borrow.
-    quitting: Rc<Cell<bool>>,
+    pub(super) resources: AppResources,
     borrow_origin: Cell<Option<BorrowOrigin>>,
 }
 
@@ -65,7 +66,7 @@ impl std::error::Error for AppAccessError {}
 impl AppCell {
     pub(super) fn new(app: App) -> Self {
         Self {
-            quitting: app.quitting.clone(),
+            resources: app.resources.clone(),
             app: RefCell::new(app),
             borrow_origin: Cell::new(None),
         }
@@ -73,19 +74,12 @@ impl AppCell {
 
     #[track_caller]
     pub(crate) fn read<R>(&self, read: impl FnOnce(&App) -> R) -> R {
-        self.try_with(read).unwrap()
+        self.try_read(read).unwrap()
     }
 
     #[track_caller]
     pub(crate) fn try_read<R>(&self, read: impl FnOnce(&App) -> R) -> Result<R, AppAccessError> {
-        if self.quitting.get() {
-            return Err(AppAccessError::Quitting);
-        }
-        self.try_with(read)
-    }
-
-    #[track_caller]
-    fn try_with<R>(&self, read: impl FnOnce(&App) -> R) -> Result<R, AppAccessError> {
+        self.check_available()?;
         let attempted = (Location::caller(), "shared");
         let starts_borrow_group = self.app.try_borrow_mut().is_ok();
         let app = self
@@ -104,7 +98,7 @@ impl AppCell {
 
     #[track_caller]
     pub(crate) fn update<R>(&self, update: impl FnOnce(&mut App) -> R) -> R {
-        self.try_with_mut(|cx| cx.update(update)).unwrap()
+        self.try_update(update).unwrap()
     }
 
     #[track_caller]
@@ -112,9 +106,6 @@ impl AppCell {
         &self,
         update: impl FnOnce(&mut App) -> R,
     ) -> Result<R, AppAccessError> {
-        if self.quitting.get() {
-            return Err(AppAccessError::Quitting);
-        }
         self.try_with_mut(|cx| cx.update(update))
     }
 
@@ -137,6 +128,7 @@ impl AppCell {
 
     #[track_caller]
     fn try_with_mut<R>(&self, f: impl FnOnce(&mut App) -> R) -> Result<R, AppAccessError> {
+        self.check_available()?;
         let attempted = (Location::caller(), "mutable");
         let mut app = self
             .app
@@ -148,6 +140,13 @@ impl AppCell {
         self.borrow_origin.set(Some(attempted));
         let _trace = trace_borrow();
         Ok(f(&mut app))
+    }
+
+    fn check_available(&self) -> Result<(), AppAccessError> {
+        if self.resources.quitting.get() {
+            return Err(AppAccessError::Quitting);
+        }
+        Ok(())
     }
 }
 

@@ -37,16 +37,16 @@ fn window_operations_distinguish_the_context_and_entity_windows(cx: &mut gpui::T
 
     let (entity, first) = cx.add_window_view(|_, _| gpui::Empty);
     let first_id = first.window_handle();
-    let second = first.cx.add_empty_window();
+    let mut second = cx.add_empty_window();
     let second_id = second.window_handle();
     let mut asynchronous = second.update(|window, cx| window.to_async(cx));
     let created = second.new_window_entity(|window, _| window.window_handle());
 
     assert_eq!(
-        entity.update_in(second, |_, window, _| window.window_handle()),
+        entity.update_in(&mut second, |_, window, _| window.window_handle()),
         first_id
     );
-    created.update_in(second, |created_in, window, _| {
+    created.update_in(&mut second, |created_in, window, _| {
         assert_eq!(*created_in, second_id);
         assert_eq!(window.window_handle(), second_id);
     });

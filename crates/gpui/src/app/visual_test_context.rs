@@ -2,9 +2,9 @@ use crate::{
     Action, AnyView, AnyWindowHandle, App, AppContext, AssetSource, BackgroundExecutor, Bounds,
     ClipboardItem, Entity, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke,
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, Point,
-    Render, Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform, Window,
-    WindowBounds, WindowHandle, WindowOptions,
-    app::test_context::{StandaloneApp, start_test_app},
+    Render, Result, Size, Task, TextSystem, VisualTestPlatform, Window, WindowBounds, WindowHandle,
+    WindowOptions,
+    app::test_context::{StandaloneApp, TestRuntime},
 };
 use anyhow::anyhow;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
@@ -20,15 +20,11 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
-    app: Rc<StandaloneApp>,
+    runtime: Rc<StandaloneApp<VisualTestPlatform>>,
     /// The background executor for running async tasks
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread
     pub foreground_executor: ForegroundExecutor,
-    /// The test dispatcher for deterministic task scheduling
-    dispatcher: TestDispatcher,
-    platform: Rc<dyn Platform>,
-    text_system: Arc<TextSystem>,
 }
 
 impl VisualTestAppContext {
@@ -64,20 +60,12 @@ impl VisualTestAppContext {
         // with controllable TestDispatcher for deterministic task scheduling
         let platform = Rc::new(VisualTestPlatform::new(platform, seed));
 
-        // Get the dispatcher and executors from the platform
-        let dispatcher = platform.dispatcher().clone();
-        let foreground_executor = platform.foreground_executor();
-        let background_executor = foreground_executor.background_executor();
-
-        let (app, text_system) = start_test_app(platform.clone(), asset_source);
+        let runtime = TestRuntime::start(platform, asset_source);
 
         Self {
-            app: Rc::new(StandaloneApp(app)),
-            background_executor,
-            foreground_executor,
-            dispatcher,
-            platform,
-            text_system,
+            background_executor: runtime.app.background_executor().clone(),
+            foreground_executor: runtime.app.foreground_executor().clone(),
+            runtime: Rc::new(StandaloneApp(runtime)),
         }
     }
 
@@ -102,7 +90,7 @@ impl VisualTestAppContext {
             size,
         };
 
-        self.app.open_window(
+        self.runtime.app.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
@@ -124,7 +112,7 @@ impl VisualTestAppContext {
 
     /// Returns the text system used by this context.
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        self.runtime.app.text_system()
     }
 
     /// Returns the background executor.
@@ -140,24 +128,24 @@ impl VisualTestAppContext {
     /// Runs all pending foreground and background tasks until there's nothing left to do.
     /// This is essential for processing async operations like tooltip timers.
     pub fn run_until_parked(&self) {
-        self.dispatcher.run_until_parked();
+        self.runtime.platform.dispatcher().run_until_parked();
     }
 
     /// Advances the simulated clock by the given duration and processes any tasks
     /// that become ready. This is essential for testing time-based behaviors like
     /// tooltip delays.
     pub fn advance_clock(&self, duration: Duration) {
-        self.dispatcher.advance_clock(duration);
+        self.runtime.platform.dispatcher().advance_clock(duration);
     }
 
     /// Updates the app state.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        self.app.update(f)
+        self.runtime.app.update(f)
     }
 
     /// Reads from the app state.
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        self.app.read(f)
+        self.runtime.app.read(f)
     }
 
     /// Updates a window.
@@ -184,7 +172,7 @@ impl VisualTestAppContext {
 
     /// Reads a global value.
     pub fn read_global<G: Global, R>(&self, f: impl FnOnce(&G, &App) -> R) -> R {
-        self.app.read_global(f)
+        self.runtime.app.read_global(f)
     }
 
     /// Sets a global value.
@@ -320,12 +308,12 @@ impl VisualTestAppContext {
 
     /// Writes to the clipboard.
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item);
+        self.runtime.platform.write_to_clipboard(item);
     }
 
     /// Reads from the clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
+        self.runtime.platform.read_from_clipboard()
     }
 
     /// Waits for a condition to become true, with a timeout.

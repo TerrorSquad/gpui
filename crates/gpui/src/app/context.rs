@@ -238,6 +238,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let this = self.weak_entity();
         let mut cx = self.app.prepare_spawn();
         self.app
+            .resources
             .foreground_executor
             .spawn_boxed(async move { f(this, &mut cx).await }.boxed_local())
     }
