@@ -1,6 +1,6 @@
 use crate::App;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, RefCell, RefMut},
     fmt,
     mem::DropGuard,
     panic::Location,
@@ -109,6 +109,13 @@ impl AppCell {
         self.try_with_mut(|cx| cx.update(update))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[track_caller]
+    pub(super) fn check_can_update(&self) -> Result<(), AppAccessError> {
+        self.try_borrow_mut((Location::caller(), "mutable"))
+            .map(drop)
+    }
+
     #[track_caller]
     pub(super) fn try_shutdown(&self) -> bool {
         self.try_with_mut(App::shutdown).is_ok()
@@ -128,18 +135,21 @@ impl AppCell {
 
     #[track_caller]
     fn try_with_mut<R>(&self, f: impl FnOnce(&mut App) -> R) -> Result<R, AppAccessError> {
-        self.check_available()?;
         let attempted = (Location::caller(), "mutable");
-        let mut app = self
-            .app
+        let mut app = self.try_borrow_mut(attempted)?;
+        self.borrow_origin.set(Some(attempted));
+        let _trace = trace_borrow();
+        Ok(f(&mut app))
+    }
+
+    fn try_borrow_mut(&self, attempted: BorrowOrigin) -> Result<RefMut<'_, App>, AppAccessError> {
+        self.check_available()?;
+        self.app
             .try_borrow_mut()
             .map_err(|_| AppAccessError::Borrowed {
                 attempted,
                 origin: self.borrow_origin.get(),
-            })?;
-        self.borrow_origin.set(Some(attempted));
-        let _trace = trace_borrow();
-        Ok(f(&mut app))
+            })
     }
 
     fn check_available(&self) -> Result<(), AppAccessError> {

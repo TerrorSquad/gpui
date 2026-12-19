@@ -3333,7 +3333,7 @@ fn render_node_body(
             element.overflow_scroll().track_scroll(handle)
         })
         .when(control && node.id % 5 == 1, |element| {
-            // Only the deterministic test dispatcher can advance the tooltip
+            // Only the deterministic test scheduler can advance the tooltip
             // deadline at a fixed step. Don't race a real timer in Criterion.
             #[cfg(test)]
             let element = element.tooltip(|_, cx| cx.new(|_| ControlPreview).into());

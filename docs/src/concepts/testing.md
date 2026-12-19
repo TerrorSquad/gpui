@@ -52,7 +52,9 @@ method gives you both `&mut Window` and `&mut App`.
 
 Use `cx.platform()` to inspect or control the simulated operating system. For
 example, `cx.platform().simulate_prompt_answer("Save")` answers a prompt.
-Use `cx.platform().window(window.into())` for the simulated platform window.
+On a `VisualTestContext`, use `cx.platform_window()` to access its simulated
+window. If the window might already be closed, use the fallible lookup
+`cx.platform().window(window.into())` instead.
 
 ## Simulate input {#simulate-input}
 
@@ -70,7 +72,8 @@ in the element tree without relying on a key binding or pointer coordinates.
 - Use `simulate_input` to type text into the focused element.
 
 These helpers simulate input inside GPUI. They don't exercise native input or
-screen-reader integration.
+screen-reader integration. Dispatching input to a closed test window or
+passing an invalid keystroke panics at the helper's call site.
 
 Use `cx.simulate_mouse_move` on `VisualTestContext` to deliver pending layout
 changes before hit testing and restore a cursor hidden while typing. Inside a

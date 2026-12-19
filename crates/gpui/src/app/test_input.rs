@@ -3,11 +3,12 @@ use crate::{
     OperatingSystem, Pixels, Point,
 };
 
-pub(super) fn keystrokes(sequence: &str, os: OperatingSystem) -> impl Iterator<Item = Keystroke> {
-    sequence.split_whitespace().map(move |source| {
-        Keystroke::parse_with_os(source, os)
-            .unwrap_or_else(|error| panic!("invalid test keystroke {source:?}: {error}"))
-    })
+#[track_caller]
+pub(super) fn parse_keystroke(source: &str, os: OperatingSystem) -> Keystroke {
+    match Keystroke::parse_with_os(source, os) {
+        Ok(keystroke) => keystroke,
+        Err(error) => panic!("invalid test keystroke {source:?}: {error}"),
+    }
 }
 
 pub(super) fn text(input: &str) -> impl Iterator<Item = Keystroke> {

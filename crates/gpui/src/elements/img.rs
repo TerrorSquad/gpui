@@ -956,7 +956,7 @@ mod tests {
             wide: test_image_with_size(16, 11),
             tall: test_image_with_size(11, 16),
         });
-        let mut platform_window = cx.platform().window(window.into()).unwrap();
+        let platform_window = cx.test_window(window.into());
         for scale_factor in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
             platform_window.simulate_scale_factor_change(scale_factor);
             cx.update_window(window.into(), |_, window, cx| {

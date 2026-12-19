@@ -147,6 +147,12 @@ impl ApplicationHandle {
         self.cell.try_update(update)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[track_caller]
+    fn check_can_update(&self) -> Result<(), AppAccessError> {
+        self.cell.check_can_update()
+    }
+
     /// Opens a window immediately between turns of the embedded event loop.
     /// The builder can borrow from the caller. During an update, use
     /// [`App::open_window`] to queue a request instead.
@@ -4254,8 +4260,8 @@ mod test {
         let user_data_dir = OsString::from("C:\\app data");
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
         let restart_path = PathBuf::from("updated-app");
-        let dispatcher = crate::TestDispatcher::new(0);
-        let platform = crate::platform::TestPlatform::new(dispatcher.foreground_executor());
+        let platform =
+            crate::platform::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(arguments.clone())
             .run_embedded(|_| {});
@@ -4276,8 +4282,8 @@ mod test {
 
     #[test]
     fn test_restart_arguments_can_be_set_after_launch() {
-        let dispatcher = crate::TestDispatcher::new(0);
-        let platform = crate::platform::TestPlatform::new(dispatcher.foreground_executor());
+        let platform =
+            crate::platform::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(vec![OsString::from("--launch-argument")])
             .run_embedded(|_| {});

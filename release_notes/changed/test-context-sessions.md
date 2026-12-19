@@ -1,3 +1,4 @@
-gpui: Cloning `TestAppContext` or `TestDispatcher` now preserves the foreground
-session. Use `cx.new_app()` for another application or `dispatcher.new_session()`
-for a separate session on the same scheduler.
+gpui: Cloning `TestAppContext` preserves its foreground session. Use
+`cx.new_app()` or `cx.new_app_builder().build()` for another application
+with its own session on the same scheduler. `TestAppContext::single()` and
+`TestAppContext::builder().build()` both use `SEED` or default to zero.

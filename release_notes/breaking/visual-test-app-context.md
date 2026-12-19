@@ -13,3 +13,7 @@ system access and `AppContext` for shared window and global operations.
   `cx.application_handle().foreground_executor().spawn(future)`.
 - Import `gpui::AppContext` to keep calling `cx.update_window(...)` and
   `cx.read_global(...)`.
+- `wait_for` now measures timeouts against the test scheduler's clock, the
+  same clock used for polling.
+- Input and action helpers panic if the window is already closed instead of
+  silently skipping dispatch.

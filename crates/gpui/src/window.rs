@@ -9218,12 +9218,12 @@ mod tests {
                 |_, cx| cx.new(|_| NotifiesOnMouseMove),
             )
             .expect("open test window");
-        let mut platform_window = cx.test_window(window.into());
+        let platform_window = cx.test_window(window.into());
         let unthrottled_frame = RequestFrameOptions {
             require_presentation: true,
             ..Default::default()
         };
-        let move_mouse = |platform_window: &mut crate::platform::TestWindow, x| {
+        let move_mouse = |platform_window: &crate::platform::TestWindow, x| {
             platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
                 position: point(px(x), px(10.)),
                 pressed_button: None,
@@ -9248,20 +9248,20 @@ mod tests {
         platform_window.simulate_frame_request(unthrottled_frame);
         let (_, dirty_before, draws_before) = samples(cx);
 
-        move_mouse(&mut platform_window, 10.);
+        move_mouse(&platform_window, 10.);
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         assert_eq!(
             samples(cx),
             (0, dirty_before, draws_before),
             "the inactive window's frame should be throttled"
         );
-        move_mouse(&mut platform_window, 20.);
+        move_mouse(&platform_window, 20.);
         platform_window.simulate_frame_request(unthrottled_frame);
         assert_eq!(samples(cx), (0, dirty_before, draws_before + 1));
 
         platform_window.simulate_active_status_change(true);
         platform_window.simulate_frame_request(unthrottled_frame);
-        move_mouse(&mut platform_window, 30.);
+        move_mouse(&platform_window, 30.);
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         let (input_samples, dirty_samples, _) = samples(cx);
         assert_eq!(input_samples, 1);
@@ -9635,7 +9635,7 @@ mod tests {
     #[gpui::test]
     fn test_fully_visible_bounds_preserve_layout_viewport(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
-        let mut platform_window = cx.test_window(window.into());
+        let platform_window = cx.test_window(window.into());
         platform_window.simulate_resize(size(px(400.), px(800.)));
         window
             .update(cx, |_, window, _| {
@@ -10141,7 +10141,7 @@ mod tests {
             (1.25, size(px(640.), px(480.))),
             (2.0, size(px(1024.), px(768.))),
         ] {
-            let mut platform_window = cx.platform().window(handle).unwrap();
+            let platform_window = cx.test_window(handle);
             platform_window.simulate_scale_factor_change(scale_factor);
             assert_eq!(
                 window_state(&mut cx),
@@ -11746,7 +11746,7 @@ mod tests {
 
     fn test_paint_at_scales(cx: &mut TestAppContext, paint: impl Fn(&mut Window) + 'static) {
         let window = cx.add_window(move |_, _| PaintTestView(Rc::new(paint)));
-        let mut platform_window = cx.platform().window(window.into()).unwrap();
+        let platform_window = cx.test_window(window.into());
         for scale in [1., 1.25, 1.5, 2., 3.] {
             platform_window.simulate_scale_factor_change(scale);
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
@@ -12352,7 +12352,7 @@ mod tests {
         let window = cx.add_window(|_, _| Root {
             button: button.clone(),
         });
-        let mut platform_window = cx.test_window(window.into());
+        let platform_window = cx.test_window(window.into());
         platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
             position: point(px(16.), px(16.)),
             pressed_button: None,

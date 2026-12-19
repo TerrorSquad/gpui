@@ -1,12 +1,12 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
-    ForegroundExecutor, Platform, PlatformDisplay, PlatformHeadlessRenderer,
-    PlatformKeyboardLayout, PlatformTextSystem, PromptButton, SharedString, SystemNotification,
-    SystemNotificationResponse, Task, WindowAppearance, WindowId, WindowParams,
+    ForegroundExecutor, HeadlessRendererFactory, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PromptButton, SharedString, SystemNotification, SystemNotificationResponse,
+    Task, WindowAppearance, WindowId, WindowParams,
     platform::test::{TestDisplay, TestWindow, request_quit, window::TestWindowState},
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::{DisplayId, PathPromptOptions, PlatformInput, TestBackgroundExecutorExt as _};
+use crate::{DisplayId, PathPromptOptions, TestBackgroundExecutorExt as _};
 use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
@@ -56,8 +56,7 @@ pub struct TestPlatform {
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
-    headless_renderer_factory:
-        Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
+    headless_renderer_factory: Option<HeadlessRendererFactory>,
     weak: Weak<Self>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
@@ -122,7 +121,7 @@ impl TestPlatform {
 
     #[cfg(test)]
     pub(crate) fn new(foreground_executor: ForegroundExecutor) -> Rc<Self> {
-        Self::with_platform(foreground_executor, Arc::new(crate::NoopTextSystem), None)
+        Self::with_resources(foreground_executor, Arc::new(crate::NoopTextSystem), None)
     }
 
     /// Simulates connecting a display and notifies the application.
@@ -184,12 +183,10 @@ impl TestPlatform {
         }
     }
 
-    pub(crate) fn with_platform(
+    pub(crate) fn with_resources(
         foreground_executor: ForegroundExecutor,
         text_system: Arc<dyn PlatformTextSystem>,
-        headless_renderer_factory: Option<
-            Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>,
-        >,
+        headless_renderer_factory: Option<HeadlessRendererFactory>,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak| TestPlatform {
             platform_info: Cell::new(crate::PlatformInfo {
@@ -427,17 +424,6 @@ impl TestPlatform {
             }
         }
         dispatched
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_event(&self, handle: AnyWindowHandle, event: PlatformInput) {
-        self.window(handle)
-            .expect("window not found")
-            .simulate_scheduled_frame();
-        if let Some(mut window) = self.window(handle) {
-            window.simulate_input(event);
-        }
-        self.run_until_parked();
     }
 
     #[cfg(any(test, feature = "test-support"))]

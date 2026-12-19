@@ -283,7 +283,7 @@ impl TestWindow {
     }
 
     /// Simulates the user resizing the window to the given logical size.
-    pub fn simulate_resize(&mut self, size: Size<Pixels>) {
+    pub fn simulate_resize(&self, size: Size<Pixels>) {
         let scale_factor = self.scale_factor();
         let mut lock = self.0.lock();
         // Always update bounds, even if no callback is registered
@@ -298,7 +298,7 @@ impl TestWindow {
 
     /// Simulates a display scale change through the resize callback, preserving logical bounds.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_scale_factor_change(&mut self, scale_factor: f32) {
+    pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
         let size = {
             let mut lock = self.0.lock();
             lock.scale_factor = scale_factor;
@@ -331,7 +331,7 @@ impl TestWindow {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_input(&mut self, event: PlatformInput) -> bool {
+    pub(crate) fn simulate_input(&self, event: PlatformInput) -> bool {
         let mut lock = self.0.lock();
         if let PlatformInput::MouseMove(_) = &event
             && let Some(platform) = lock.platform.upgrade()
@@ -801,7 +801,7 @@ impl PlatformWindow for TestWindow {
             lock.platform.upgrade()
         };
         if let Some(platform) = platform {
-            let mut window = Self::from_state(self.0.clone());
+            let window = Self::from_state(self.0.clone());
             platform
                 .foreground_executor()
                 .spawn(async move {

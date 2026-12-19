@@ -1,5 +1,5 @@
 use crate::{
-    Empty, EmptyView, Global, Modifiers, MouseButton, Platform as _, TestAppContext,
+    Bounds, Empty, EmptyView, Global, Modifiers, MouseButton, Platform as _, TestAppContext,
     VisualTestContext, Window, div, point, prelude::*, px, size,
 };
 use std::{cell::Cell, rc::Rc};
@@ -29,6 +29,29 @@ fn test_basic_usage() {
     window
         .read_with(&cx, |counter, _| assert_eq!(counter.0, 1))
         .unwrap();
+}
+
+#[test]
+fn raw_window_helpers_keep_their_bounds_and_leave_initial_frames_pending() {
+    let mut cx = TestAppContext::single();
+    let frames = Rc::new(Cell::new(0));
+    let build_window = |window: &mut Window, _: &mut Context<Empty>| {
+        let frames = frames.clone();
+        window.on_next_frame(move |_, _| frames.set(frames.get() + 1));
+        Empty
+    };
+    let display = cx.read(|app| Bounds::maximized(None, app));
+    let sized = Bounds::new(point(px(0.), px(0.)), size(px(640.), px(480.)));
+    let maximized_window = cx.add_window(&build_window);
+    let sized_window = cx.open_window(sized.size, build_window);
+    assert_eq!(frames.get(), 0);
+    for (window, bounds) in [(maximized_window, display), (sized_window, sized)] {
+        let window = VisualTestContext::from_window(window.into(), &cx);
+        let platform_window = window.platform_window();
+        assert_eq!(crate::PlatformWindow::bounds(&platform_window), bounds);
+    }
+    cx.run_until_parked();
+    assert_eq!(frames.get(), 2);
 }
 
 #[test]
@@ -173,6 +196,21 @@ fn simulated_input_hits_the_pending_frame() {
     window
         .read_with(&cx, |button, _| assert!(button.pressed))
         .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "simulated test window not found")]
+fn simulated_click_on_a_closed_window_panics() {
+    let mut cx = TestAppContext::single().add_empty_window();
+    cx.update(|window, _| window.remove_window());
+    cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+}
+
+#[test]
+#[should_panic(expected = "invalid test keystroke \"ctrl-not-a-key\"")]
+fn malformed_test_keystroke_identifies_the_invalid_token() {
+    let mut cx = TestAppContext::single().add_empty_window();
+    cx.simulate_keystrokes("ctrl-not-a-key");
 }
 
 #[test]

@@ -1,8 +1,8 @@
 use crate::{
     Action, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource, Bounds, Entity,
     Global, GlobalContext, InputEvent, Keystroke, Modifiers, MouseButton, Pixels, Platform, Point,
-    Render, Result, Size, VisualTestPlatform, Window, WindowBounds, WindowHandle, WindowOptions,
-    app::test_context::TestRuntime, app::test_input,
+    Render, Result, Size, TestBackgroundExecutorExt as _, VisualTestPlatform, Window, WindowBounds,
+    WindowHandle, WindowOptions, app::test_context::TestRuntime, app::test_input,
 };
 use anyhow::anyhow;
 use std::{rc::Rc, sync::Arc, time::Duration};
@@ -23,11 +23,11 @@ pub struct VisualTestAppContext {
 
 impl VisualTestAppContext {
     /// Creates a new `VisualTestAppContext` with real macOS platform rendering
-    /// but deterministic task scheduling via TestDispatcher.
+    /// but deterministic task scheduling.
     ///
     /// This provides:
     /// - Real Metal/compositor rendering for accurate screenshots
-    /// - Deterministic task scheduling via TestDispatcher
+    /// - Deterministic task scheduling
     /// - Controllable time via `advance_clock`
     ///
     /// Note: This uses a no-op asset source, so SVG icons won't render.
@@ -44,15 +44,10 @@ impl VisualTestAppContext {
         platform: Rc<dyn Platform>,
         asset_source: Arc<dyn AssetSource>,
     ) -> Self {
-        // Use a seeded RNG for deterministic behavior
-        let seed = std::env::var("SEED")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        // Create a visual test platform that combines real Mac rendering
-        // with controllable TestDispatcher for deterministic task scheduling
-        let platform = Rc::new(VisualTestPlatform::new(platform, seed));
+        let platform = Rc::new(VisualTestPlatform::new(
+            platform,
+            crate::test::default_seed(),
+        ));
 
         Self {
             runtime: Rc::new(TestRuntime::start(platform, asset_source)),
@@ -113,14 +108,18 @@ impl VisualTestAppContext {
     /// Runs all pending foreground and background tasks until there's nothing left to do.
     /// This is essential for processing async operations like tooltip timers.
     pub fn run_until_parked(&self) {
-        self.platform().dispatcher().run_until_parked();
+        self.application_handle()
+            .background_executor()
+            .run_until_parked();
     }
 
     /// Advances the simulated clock by the given duration and processes any tasks
     /// that become ready. This is essential for testing time-based behaviors like
     /// tooltip delays.
     pub fn advance_clock(&self, duration: Duration) {
-        self.platform().dispatcher().advance_clock(duration);
+        self.application_handle()
+            .background_executor()
+            .advance_clock(duration);
     }
 
     /// Updates the app state.
@@ -151,23 +150,26 @@ impl VisualTestAppContext {
     /// Simulates a sequence of keystrokes on the given window.
     ///
     /// Keystrokes are specified as a space-separated string, e.g., "cmd-p escape".
+    #[track_caller]
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
         let os = self.read(|cx| cx.platform_info().os);
-        for keystroke in test_input::keystrokes(keystrokes, os) {
-            self.dispatch_keystroke(window, keystroke);
+        for source in keystrokes.split_whitespace() {
+            self.dispatch_keystroke(window, test_input::parse_keystroke(source, os));
         }
         self.run_until_parked();
     }
 
     /// Dispatches a single keystroke to a window.
+    #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
         self.update_window(window, |_, window, cx| {
             window.dispatch_keystroke(keystroke, cx);
         })
-        .ok();
+        .expect("failed to dispatch keystroke to test window");
     }
 
     /// Simulates typing text input on the given window.
+    #[track_caller]
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
         for keystroke in test_input::text(input) {
             self.dispatch_keystroke(window, keystroke);
@@ -176,6 +178,7 @@ impl VisualTestAppContext {
     }
 
     /// Simulates a mouse move event.
+    #[track_caller]
     pub fn simulate_mouse_move(
         &mut self,
         window: AnyWindowHandle,
@@ -190,6 +193,7 @@ impl VisualTestAppContext {
     }
 
     /// Simulates a mouse down event.
+    #[track_caller]
     pub fn simulate_mouse_down(
         &mut self,
         window: AnyWindowHandle,
@@ -201,6 +205,7 @@ impl VisualTestAppContext {
     }
 
     /// Simulates a mouse up event.
+    #[track_caller]
     pub fn simulate_mouse_up(
         &mut self,
         window: AnyWindowHandle,
@@ -212,6 +217,7 @@ impl VisualTestAppContext {
     }
 
     /// Simulates a click (mouse down followed by mouse up).
+    #[track_caller]
     pub fn simulate_click(
         &mut self,
         window: AnyWindowHandle,
@@ -223,44 +229,46 @@ impl VisualTestAppContext {
     }
 
     /// Simulates an input event on the given window.
+    #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, window: AnyWindowHandle, event: E) {
         self.update_window(window, |_, window, cx| {
             window.dispatch_event(event.to_platform_input(), cx);
         })
-        .ok();
+        .expect("failed to dispatch input event to test window");
         self.run_until_parked();
     }
 
     /// Dispatches an action to the given window.
+    #[track_caller]
     pub fn dispatch_action(&mut self, window: AnyWindowHandle, action: impl Action) {
         self.update_window(window, |_, window, cx| {
             window.dispatch_action(action.boxed_clone(), cx);
         })
-        .ok();
+        .expect("failed to dispatch action to test window");
         self.run_until_parked();
     }
 
-    /// Waits for a condition to become true, with a timeout.
+    /// Polls a condition every 10 ms of test time, including at the deadline.
     pub async fn wait_for<T: 'static>(
         &mut self,
         entity: &Entity<T>,
         predicate: impl Fn(&T) -> bool,
         timeout: Duration,
     ) -> Result<()> {
-        let start = web_time::Instant::now();
+        let executor = self.application_handle().background_executor();
+        let start = executor.now();
         loop {
+            self.run_until_parked();
             if self.read(|cx| predicate(entity.read(cx))) {
                 return Ok(());
             }
 
-            if start.elapsed() > timeout {
+            let remaining = timeout.saturating_sub(executor.now().duration_since(start));
+            if remaining.is_zero() {
                 return Err(anyhow!("Timed out waiting for condition"));
             }
-
-            self.run_until_parked();
-            self.application_handle()
-                .background_executor()
-                .timer(Duration::from_millis(10))
+            executor
+                .timer(remaining.min(Duration::from_millis(10)))
                 .await;
         }
     }
@@ -274,7 +282,8 @@ impl VisualTestAppContext {
         self.update_window(window, |_, window, cx| window.capture_screenshot(cx))?
     }
 
-    /// Waits for animations to complete by waiting a couple of frames.
+    /// Waits 32 ms of test time and drains ready tasks. This does not guarantee
+    /// that an animation has finished or that native frames have been presented.
     pub async fn wait_for_animations(&self) {
         self.application_handle()
             .background_executor()
@@ -291,5 +300,27 @@ impl AppContext for VisualTestAppContext {
 
     fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
         self.update(update)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VisualTestAppContext;
+    use crate::{AppContext as _, Empty, Modifiers, platform::TestPlatform, point, px};
+
+    #[test]
+    #[should_panic(expected = "failed to dispatch input event to test window: window not found")]
+    fn visual_click_on_a_closed_window_panics_but_screenshot_returns_an_error() {
+        let mut cx = VisualTestAppContext::new(TestPlatform::new(
+            crate::test::new_scheduler(0).foreground().into(),
+        ));
+        let window = cx
+            .open_offscreen_window_default(|_, app| app.new(|_| Empty))
+            .expect("open visual test window")
+            .into();
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .expect("close visual test window");
+        assert!(cx.capture_screenshot(window).is_err());
+        cx.simulate_click(window, point(px(10.), px(10.)), Modifiers::none());
     }
 }

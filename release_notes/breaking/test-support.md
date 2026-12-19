@@ -18,6 +18,10 @@ Call `set_image_decoder`, `set_name`, `disable_accessibility` and
 **Globals.** Import `gpui::AppContext` to use `cx.read_global(...)`. The other
 global helpers remain available directly on the test context.
 
+**Observation streams.** `cx.notifications(...)` and `cx.events(...)` return
+`gpui::Observation` and unsubscribe when dropped. If you used receiver-specific
+methods, import `futures::StreamExt` and use `next().await` to read each item.
+
 **Entity and executor helpers.** If you import `gpui::prelude::*`, no new
 imports are needed. Otherwise, import the traits you use:
 

@@ -2,15 +2,14 @@ use crate::{
     Action, AnyWindowHandle, App, AppAccessError, AppContext, Application, ApplicationHandle,
     AssetSource, AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, Element, Empty,
     EventEmitter, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, Pixels, Platform, PlatformHeadlessRenderer,
+    ModifiersChangedEvent, MouseButton, Observation, Pixels, Platform, PlatformHeadlessRenderer,
     PlatformTextSystem, Point, Render, Result, Size, Task, TestBackgroundExecutorExt as _,
-    TestDispatcher, TextSystem, Window, WindowBounds, WindowContext, WindowHandle, WindowOptions,
-    WindowVisibility,
+    TextSystem, Window, WindowBounds, WindowContext, WindowHandle, WindowOptions, WindowVisibility,
     app::test_input,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 
 use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -44,25 +43,23 @@ impl<P> TestRuntime<P> {
                 callback();
             }
         };
-        let defer = match self.app.try_update(|_| ()) {
-            Ok(()) => false,
-            Err(AppAccessError::Borrowed { .. }) => true,
-            Err(AppAccessError::Quitting | AppAccessError::Released) => return cleanup(),
-        };
-        let shutdown = move |app: &ApplicationHandle| {
-            cleanup();
-            app.read(App::quit);
-            app.background_executor().run_until_parked();
-        };
-        if defer {
-            let app = self.app.clone();
-            self.app
-                .foreground_executor()
-                .spawn(async move { shutdown(&app) })
-                .detach();
-        } else {
-            shutdown(&self.app);
+        match self.app.check_can_update() {
+            Ok(()) => Self::finish_quit(&self.app, cleanup),
+            Err(AppAccessError::Borrowed { .. }) => {
+                let app = self.app.clone();
+                self.app
+                    .foreground_executor()
+                    .spawn(async move { Self::finish_quit(&app, cleanup) })
+                    .detach();
+            }
+            Err(AppAccessError::Quitting | AppAccessError::Released) => cleanup(),
         }
+    }
+
+    fn finish_quit(app: &ApplicationHandle, cleanup: impl FnOnce()) {
+        cleanup();
+        app.read(App::quit);
+        app.background_executor().run_until_parked();
     }
 }
 
@@ -84,19 +81,37 @@ pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
-/// Configures a standalone simulated application. Each window can optionally
+enum TestSchedule {
+    Standalone(u64),
+    Shared {
+        executor: ForegroundExecutor,
+        fn_name: Option<&'static str>,
+    },
+}
+
+/// Configures a simulated application. Each window can optionally
 /// create its own renderer for screenshot capture.
 pub struct TestAppBuilder {
-    seed: Option<u64>,
+    schedule: TestSchedule,
     assets: Arc<dyn AssetSource>,
     text_system: Arc<dyn PlatformTextSystem>,
-    renderer_factory: Option<Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
+    renderer_factory: Option<crate::HeadlessRendererFactory>,
 }
 
 impl TestAppBuilder {
-    /// Overrides the scheduler seed (otherwise `SEED`, falling back to zero).
+    fn new(schedule: TestSchedule) -> Self {
+        Self {
+            schedule,
+            assets: Arc::new(()),
+            text_system: Arc::new(crate::NoopTextSystem),
+            renderer_factory: None,
+        }
+    }
+
+    /// Selects an independent scheduler with this seed, even on a builder
+    /// returned by [`TestAppContext::new_app_builder`].
     pub fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = Some(seed);
+        self.schedule = TestSchedule::Standalone(seed);
         self
     }
 
@@ -121,19 +136,16 @@ impl TestAppBuilder {
         self
     }
 
-    /// Starts a standalone application on its own deterministic scheduler.
+    /// Starts the configured application in its own foreground session.
     pub fn build(self) -> TestAppContext {
-        let seed = self
-            .seed
-            .or_else(|| std::env::var("SEED").ok()?.parse().ok())
-            .unwrap_or(0);
-        let executor = TestDispatcher::new(seed).foreground_executor();
-        self.start(executor, None)
-    }
-
-    fn start(self, executor: ForegroundExecutor, fn_name: Option<&'static str>) -> TestAppContext {
+        let (executor, fn_name) = match self.schedule {
+            TestSchedule::Standalone(seed) => {
+                (crate::test::new_scheduler(seed).foreground().into(), None)
+            }
+            TestSchedule::Shared { executor, fn_name } => (executor, fn_name),
+        };
         let platform =
-            TestPlatform::with_platform(executor, self.text_system, self.renderer_factory);
+            TestPlatform::with_resources(executor, self.text_system, self.renderer_factory);
         TestAppContext {
             runtime: Rc::new(TestRuntime::start(platform, self.assets)),
             fn_name,
@@ -171,37 +183,23 @@ impl TestAppContext {
         &self.runtime.platform
     }
 
-    /// Configures a standalone application with optional real assets, text and rendering.
+    /// Configures a standalone application. Its scheduler uses `SEED`, falling back to zero.
     pub fn builder() -> TestAppBuilder {
-        TestAppBuilder {
-            seed: None,
-            assets: Arc::new(()),
-            text_system: Arc::new(crate::NoopTextSystem),
-            renderer_factory: None,
-        }
+        TestAppBuilder::new(TestSchedule::Standalone(crate::test::default_seed()))
     }
 
-    /// Creates an app with its own foreground session on the given dispatcher's scheduler.
-    /// Usually you can rely on `#[gpui::test]` to do this for you.
-    pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
-        Self::builder().start(dispatcher.new_session_executor(), fn_name)
+    #[doc(hidden)]
+    pub fn for_test(scheduler: &Arc<gpui_scheduler::TestScheduler>, name: &'static str) -> Self {
+        TestAppBuilder::new(TestSchedule::Shared {
+            executor: scheduler.foreground().into(),
+            fn_name: Some(name),
+        })
+        .build()
     }
 
-    /// Creates an independent test app backed by the provided platform text system.
-    pub fn build_with_text_system(
-        dispatcher: TestDispatcher,
-        fn_name: Option<&'static str>,
-        platform_text_system: Arc<dyn PlatformTextSystem>,
-    ) -> Self {
-        Self::builder()
-            .with_text_system(platform_text_system)
-            .start(dispatcher.new_session_executor(), fn_name)
-    }
-
-    /// Create a single TestAppContext, for non-multi-client tests
+    /// Creates a standalone application using the default builder settings.
     pub fn single() -> Self {
-        let dispatcher = TestDispatcher::new(0);
-        Self::build(dispatcher, None)
+        Self::builder().build()
     }
 
     /// The name of the test function that created this `TestAppContext`
@@ -211,21 +209,22 @@ impl TestAppContext {
 
     /// Creates a separate app with its own foreground session on the same scheduler.
     pub fn new_app(&self) -> TestAppContext {
-        Self::builder().start(self.new_session_executor(), self.fn_name)
+        self.new_app_builder().build()
     }
 
-    /// Creates a separate app on the same scheduler with a custom text system.
-    pub fn new_app_with_text_system(&self, text_system: Arc<dyn PlatformTextSystem>) -> Self {
-        Self::builder()
-            .with_text_system(text_system)
-            .start(self.new_session_executor(), self.fn_name)
-    }
-
-    fn new_session_executor(&self) -> ForegroundExecutor {
+    /// Configures another application on the same scheduler. Assets, text and
+    /// rendering start with the standalone defaults, not the parent's resources.
+    pub fn new_app_builder(&self) -> TestAppBuilder {
         let executor = self.background_executor();
         let session = crate::test::scheduler(executor).allocate_session_id();
-        gpui_scheduler::LocalExecutor::for_session(executor.as_ref().scheduler().clone(), session)
-            .into()
+        let local = gpui_scheduler::LocalExecutor::for_session(
+            executor.as_ref().scheduler().clone(),
+            session,
+        );
+        TestAppBuilder::new(TestSchedule::Shared {
+            executor: local.into(),
+            fn_name: self.fn_name,
+        })
     }
 
     /// Runs cleanup and requests shutdown once across all clones. If called
@@ -290,6 +289,7 @@ impl TestAppContext {
     }
 
     /// Opens a window sized to the simulated display.
+    #[track_caller]
     pub fn add_window<F, V>(&mut self, build_window: F) -> WindowHandle<V>
     where
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
@@ -297,17 +297,14 @@ impl TestAppContext {
     {
         // Some tests rely on the window size matching the bounds of the test display
         let bounds = self.read(|cx| Bounds::maximized(None, cx));
-        self.application_handle()
-            .open_window(test_window_options(bounds), |window, cx| {
-                cx.new(|cx| build_window(window, cx))
-            })
-            .unwrap()
+        self.open_window_with_bounds(bounds, build_window)
     }
 
     /// Opens a new window with a specific size.
     ///
     /// Unlike `add_window` which uses maximized bounds, this allows controlling
     /// the window dimensions, which is important for layout-sensitive tests.
+    #[track_caller]
     pub fn open_window<F, V>(
         &mut self,
         window_size: Size<Pixels>,
@@ -317,37 +314,48 @@ impl TestAppContext {
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
         V: 'static + Render,
     {
+        self.open_window_with_bounds(Bounds::new(Point::default(), window_size), build_window)
+    }
+
+    #[track_caller]
+    fn open_window_with_bounds<V: Render + 'static>(
+        &self,
+        bounds: Bounds<Pixels>,
+        build_window: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+    ) -> WindowHandle<V> {
         self.application_handle()
-            .open_window(
-                test_window_options(Bounds {
-                    origin: Point::default(),
-                    size: window_size,
-                }),
-                |window, cx| cx.new(|cx| build_window(window, cx)),
-            )
-            .unwrap()
+            .open_window(test_window_options(bounds), |window, cx| {
+                cx.new(|cx| build_window(window, cx))
+            })
+            .expect("failed to open test window")
     }
 
     /// Adds a new window with no content and returns its visual test context.
+    #[track_caller]
     pub fn add_empty_window(&mut self) -> VisualTestContext {
         let window = self.add_window(|_, _| Empty);
-        let cx = VisualTestContext::from_window(window.into(), self);
-        cx.run_until_parked();
-        cx
+        self.pumped_visual_context(window.into())
     }
 
     /// Adds a new window and returns its root view and an owned visual test context.
     /// Bind the context as `mut` to update the window or simulate input.
+    #[track_caller]
     pub fn add_window_view<F, V>(&mut self, build_root_view: F) -> (Entity<V>, VisualTestContext)
     where
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
         V: 'static + Render,
     {
         let window = self.add_window(build_root_view);
-        let view = window.entity(self).unwrap();
-        let cx = VisualTestContext::from_window(window.into(), self);
+        let view = window
+            .entity(self)
+            .expect("failed to read test window root");
+        (view, self.pumped_visual_context(window.into()))
+    }
+
+    fn pumped_visual_context(&self, window: AnyWindowHandle) -> VisualTestContext {
+        let cx = VisualTestContext::from_window(window, self);
         cx.run_until_parked();
-        (view, cx)
+        cx
     }
 
     /// returns the TextSystem
@@ -395,31 +403,33 @@ impl TestAppContext {
     }
 
     /// Simulate dispatching an action to the currently focused node in the window.
+    #[track_caller]
     pub fn dispatch_action<A>(&mut self, window: AnyWindowHandle, action: A)
     where
         A: Action,
     {
-        window
-            .update(self, |_, window, cx| {
-                window.dispatch_action(action.boxed_clone(), cx)
-            })
-            .unwrap();
+        self.update_window(window, |_, window, cx| {
+            window.dispatch_action(action.boxed_clone(), cx)
+        })
+        .expect("failed to dispatch action to test window");
 
         self.run_until_parked()
     }
 
     /// Types a space-separated sequence of keystrokes, such as `"cmd-k left"`,
     /// and runs the background executor until it's parked.
+    #[track_caller]
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
         let os = self.read(|cx| cx.platform_info().os);
-        for keystroke in test_input::keystrokes(keystrokes, os) {
-            self.dispatch_keystroke(window, keystroke);
+        for source in keystrokes.split_whitespace() {
+            self.dispatch_keystroke(window, test_input::parse_keystroke(source, os));
         }
 
         self.run_until_parked()
     }
 
     /// Types literal text one character at a time, then drives a display tick.
+    #[track_caller]
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
         for keystroke in test_input::text(input) {
             self.dispatch_keystroke(window, keystroke);
@@ -428,56 +438,46 @@ impl TestAppContext {
         self.run_until_parked()
     }
 
-    /// dispatches a single Keystroke (see also `simulate_keystrokes` and `simulate_input`)
+    /// Dispatches a single keystroke without pumping the scheduler.
+    #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
         self.update_window(window, |_, window, cx| {
             window.dispatch_keystroke(keystroke, cx)
         })
-        .unwrap();
+        .expect("failed to dispatch keystroke to test window");
     }
 
     /// Returns the `TestWindow` backing the given handle.
+    #[track_caller]
     pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
-        self.platform().window(window).expect("window not found")
+        let Some(window) = self.platform().window(window) else {
+            panic!("simulated test window not found: {:?}", window.window_id());
+        };
+        window
     }
 
-    /// Returns a stream of notifications whenever the Entity is updated.
-    pub fn notifications<T: 'static>(
-        &mut self,
-        entity: &Entity<T>,
-    ) -> impl Stream<Item = ()> + use<T> {
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        self.update(|cx| {
-            cx.observe(entity, {
-                let tx = tx.clone();
-                move |_, _| {
-                    let _ = tx.unbounded_send(());
-                }
-            })
-            .detach();
-            cx.observe_release(entity, move |_, _| tx.close_channel())
-                .detach()
-        });
-        rx
+    /// Returns a stream of notifications whenever the entity calls [`Context::notify`].
+    /// The stream drains and ends when the entity is released. Dropping it unsubscribes.
+    pub fn notifications<T: 'static>(&mut self, entity: &Entity<T>) -> Observation<()> {
+        crate::observe(entity, self)
     }
 
-    /// Returns a stream of events emitted by the given Entity.
+    /// Returns a stream of events emitted by the given entity.
+    /// The stream drains and ends when the entity is released. Dropping it unsubscribes.
     pub fn events<Evt, T: 'static + EventEmitter<Evt>>(
         &mut self,
         entity: &Entity<T>,
-    ) -> futures::channel::mpsc::UnboundedReceiver<Evt>
+    ) -> Observation<Evt>
     where
         Evt: 'static + Clone,
     {
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        entity
-            .update(self, |_, cx: &mut Context<T>| {
-                cx.subscribe(entity, move |_entity, _handle, event, _cx| {
-                    let _ = tx.unbounded_send(event.clone());
-                })
+        let (tx, rx) = async_channel::unbounded();
+        let subscription = self.update(|cx| {
+            cx.subscribe(entity, move |_, event: &Evt, _| {
+                let _ = tx.try_send(event.clone());
             })
-            .detach();
-        rx
+        });
+        Observation::new(rx, subscription)
     }
 
     /// Runs until the given condition becomes true. (Prefer `run_until_parked` if you
@@ -528,10 +528,11 @@ pub struct VisualTestContext {
 
 impl VisualTestContext {
     /// Provides a `Window` and `App` for the duration of the closure.
+    #[track_caller]
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx
             .update_window(self.window, |_, window, cx| f(window, cx))
-            .expect("window was unexpectedly closed")
+            .expect("failed to update test window")
     }
 
     /// Creates a new VisualTestContext. You would typically shadow the passed in
@@ -544,7 +545,16 @@ impl VisualTestContext {
         }
     }
 
+    /// Returns the simulated platform window backing this context.
+    ///
+    /// Panics if the window is no longer registered.
+    #[track_caller]
+    pub fn platform_window(&self) -> TestWindow {
+        self.cx.test_window(self.window)
+    }
+
     /// Dispatch the action to the currently focused node.
+    #[track_caller]
     pub fn dispatch_action<A>(&mut self, action: A)
     where
         A: Action,
@@ -553,36 +563,40 @@ impl VisualTestContext {
     }
 
     /// Read the title off the window (set by `Window#set_window_title`)
-    pub fn window_title(&mut self) -> Option<String> {
-        self.cx.test_window(self.window).title()
+    #[track_caller]
+    pub fn window_title(&self) -> Option<String> {
+        self.platform_window().title()
     }
 
     /// Read the document path off the window (set by `Window#set_document_path`)
-    pub fn document_path(&mut self) -> Option<std::path::PathBuf> {
-        self.cx.test_window(self.window).document_path()
+    #[track_caller]
+    pub fn document_path(&self) -> Option<std::path::PathBuf> {
+        self.platform_window().document_path()
     }
 
     /// Read the last previewed file and its dismiss keystrokes off the window
     /// (set by `Window#preview_file`)
-    pub fn previewed_file(
-        &mut self,
-    ) -> Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)> {
-        self.cx.test_window(self.window).previewed_file()
+    #[track_caller]
+    pub fn previewed_file(&self) -> Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)> {
+        self.platform_window().previewed_file()
     }
 
     /// Simulate a sequence of keystrokes `cx.simulate_keystrokes("cmd-p escape")`
     /// Automatically runs until parked.
+    #[track_caller]
     pub fn simulate_keystrokes(&mut self, keystrokes: &str) {
         self.cx.simulate_keystrokes(self.window, keystrokes)
     }
 
     /// Simulate typing text `cx.simulate_input("hello")`
     /// Automatically runs until parked.
+    #[track_caller]
     pub fn simulate_input(&mut self, input: &str) {
         self.cx.simulate_input(self.window, input)
     }
 
     /// Simulate a mouse move event to the given point
+    #[track_caller]
     pub fn simulate_mouse_move(
         &mut self,
         position: Point<Pixels>,
@@ -593,6 +607,7 @@ impl VisualTestContext {
     }
 
     /// Simulate a mouse down event to the given point
+    #[track_caller]
     pub fn simulate_mouse_down(
         &mut self,
         position: Point<Pixels>,
@@ -603,6 +618,7 @@ impl VisualTestContext {
     }
 
     /// Simulate a mouse up event to the given point
+    #[track_caller]
     pub fn simulate_mouse_up(
         &mut self,
         position: Point<Pixels>,
@@ -613,12 +629,14 @@ impl VisualTestContext {
     }
 
     /// Simulate a primary mouse click at the given point
+    #[track_caller]
     pub fn simulate_click(&mut self, position: Point<Pixels>, modifiers: Modifiers) {
         self.simulate_mouse_down(position, MouseButton::Left, modifiers);
         self.simulate_mouse_up(position, MouseButton::Left, modifiers);
     }
 
     /// Simulates a precise pointer scroll, as from a trackpad.
+    #[track_caller]
     pub fn simulate_scroll(&mut self, position: Point<Pixels>, delta: Point<Pixels>) {
         self.simulate_event(crate::ScrollEvent {
             position,
@@ -630,6 +648,7 @@ impl VisualTestContext {
     }
 
     /// Simulate a modifiers changed event
+    #[track_caller]
     pub fn simulate_modifiers_change(&mut self, modifiers: Modifiers) {
         self.simulate_event(ModifiersChangedEvent {
             modifiers,
@@ -638,6 +657,7 @@ impl VisualTestContext {
     }
 
     /// Simulate a capslock changed event
+    #[track_caller]
     pub fn simulate_capslock_change(&mut self, on: bool) {
         self.simulate_event(ModifiersChangedEvent {
             modifiers: Modifiers::none(),
@@ -646,19 +666,22 @@ impl VisualTestContext {
     }
 
     /// Simulates the user resizing the window to the new size.
+    #[track_caller]
     pub fn simulate_resize(&self, size: Size<Pixels>) {
-        self.test_window(self.window).simulate_resize(size)
+        self.platform_window().simulate_resize(size)
     }
 
     /// Simulates a change in whether the platform is presenting this window.
+    #[track_caller]
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
-        self.test_window(self.window)
+        self.platform_window()
             .simulate_visibility_change(visibility);
     }
 
     /// Simulates the window moving to a display with a different scale factor.
+    #[track_caller]
     pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
-        self.test_window(self.window)
+        self.platform_window()
             .simulate_scale_factor_change(scale_factor)
     }
 
@@ -666,19 +689,21 @@ impl VisualTestContext {
     ///
     /// Returns `None` in builds without `debug_assertions`, which don't record
     /// selectors; see [`crate::InteractiveElement::debug_selector`].
+    #[track_caller]
     pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
         self.update(|window, _| window.debug_bounds(selector))
     }
 
     /// Simulates a screen reader connecting to this window.
-    pub fn simulate_accessibility_activation(&mut self) {
-        self.test_window(self.window)
-            .simulate_accessibility_activation();
+    #[track_caller]
+    pub fn simulate_accessibility_activation(&self) {
+        self.platform_window().simulate_accessibility_activation();
         self.run_until_parked();
     }
 
     /// Deliver pending window work before painting the element so it remains
     /// the hit-test target for the next simulated event.
+    #[track_caller]
     pub fn draw<E>(
         &mut self,
         origin: Point<Pixels>,
@@ -688,19 +713,27 @@ impl VisualTestContext {
     where
         E: Element,
     {
-        self.test_window(self.window).simulate_scheduled_frame();
+        self.platform_window().simulate_scheduled_frame();
         self.update(|window, cx| window.draw_element_for_test(origin, space.into(), f, cx))
     }
 
     /// Deliver a pending frame before platform input so hit testing uses the
     /// latest layout. Drain ready work and a display tick after dispatch.
+    #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        self.platform()
-            .simulate_event(self.window, event.to_platform_input());
+        let event = event.to_platform_input();
+        self.platform_window().simulate_scheduled_frame();
+        // The frame callback may close the window.
+        if let Some(window) = self.platform().window(self.window) {
+            window.simulate_input(event);
+        }
+        self.run_until_parked();
     }
 
     /// Simulates the user blurring the window.
-    pub fn deactivate_window(&mut self) {
+    #[track_caller]
+    pub fn deactivate_window(&self) {
+        self.platform_window();
         if Some(self.window) == self.platform().active_window() {
             self.platform().set_active_window(None)
         }
@@ -709,8 +742,9 @@ impl VisualTestContext {
 
     /// Simulates the user closing the window.
     /// Returns true if the window was closed.
-    pub fn simulate_close(&mut self) -> bool {
-        self.test_window(self.window).simulate_should_close()
+    #[track_caller]
+    pub fn simulate_close(&self) -> bool {
+        self.platform_window().simulate_should_close()
     }
 }
 
@@ -757,13 +791,103 @@ impl WindowContext for VisualTestContext {
 mod tests {
     use crate::TestBackgroundExecutorExt as _;
     use crate::{
-        App, Empty, PathPromptOptions, SystemNotification, SystemNotificationAction,
-        SystemNotificationResponse, TestAppContext, VisualTestContext, WindowContext as _,
+        App, AppContext as _, Empty, EventEmitter, PathPromptOptions, SystemNotification,
+        SystemNotificationAction, SystemNotificationResponse, TestAppContext, VisualTestContext,
+        WindowContext as _,
     };
+    use futures::{FutureExt as _, StreamExt as _};
     use std::cell::{Cell, RefCell};
     use std::mem::DropGuard;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    struct StreamEmitter;
+    impl EventEmitter<u32> for StreamEmitter {}
+
+    #[gpui::test]
+    fn entity_streams_unsubscribe_on_drop(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| StreamEmitter);
+        drop(cx.notifications(&entity));
+        drop(cx.events(&entity));
+
+        cx.read(|app| {
+            let id = entity.entity_id();
+            let observers = app.observers.remove(&id).into_iter().count();
+            let release_listeners = app.release_listeners.remove(&id).into_iter().count();
+            let event_listeners = app.event_listeners.remove(&id).into_iter().count();
+            assert_eq!((observers, release_listeners, event_listeners), (0, 0, 0));
+        });
+    }
+
+    #[gpui::test]
+    fn entity_streams_events_do_not_access_the_emitter(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| StreamEmitter);
+        cx.update(App::clear_accessed_entities);
+        let mut events = cx.events(&entity);
+        assert!(cx.update(|app| app.entities.take_accessed().is_empty()));
+
+        cx.update(|app| {
+            entity.update(app, |_, cx| cx.emit(1));
+            app.clear_accessed_entities();
+        });
+        assert!(cx.update(|app| app.entities.take_accessed().is_empty()));
+        assert_eq!(events.next().now_or_never(), Some(Some(1)));
+    }
+
+    #[gpui::test]
+    fn entity_streams_drain_on_release(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| StreamEmitter);
+        let mut notifications = cx.notifications(&entity);
+        let mut events = cx.events(&entity);
+        entity.update(cx, |_, cx| {
+            cx.notify();
+            cx.emit(1);
+            cx.emit(2);
+        });
+        entity.update(cx, |_, cx| cx.notify());
+        drop(entity);
+        cx.update(|_| ());
+
+        assert_eq!(notifications.next().now_or_never(), Some(Some(())));
+        assert_eq!(notifications.next().now_or_never(), Some(Some(())));
+        assert_eq!(notifications.next().now_or_never(), Some(None));
+        assert_eq!(events.next().now_or_never(), Some(Some(1)));
+        assert_eq!(events.next().now_or_never(), Some(Some(2)));
+        assert_eq!(events.next().now_or_never(), Some(None));
+    }
+
+    #[test]
+    fn entity_streams_drain_on_app_drop() {
+        let mut cx = TestAppContext::single();
+        let entity = cx.new(|_| StreamEmitter);
+        let mut notifications = cx.notifications(&entity);
+        let mut events = cx.events(&entity);
+        entity.update(&mut cx, |_, cx| {
+            cx.notify();
+            cx.emit(1);
+        });
+        cx.quit();
+        drop(entity);
+        drop(cx);
+
+        assert_eq!(notifications.next().now_or_never(), Some(Some(())));
+        assert_eq!(notifications.next().now_or_never(), Some(None));
+        assert_eq!(events.next().now_or_never(), Some(Some(1)));
+        assert_eq!(events.next().now_or_never(), Some(None));
+    }
+
+    #[gpui::test]
+    fn entity_streams_unsubscribe_when_condition_is_cancelled(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| StreamEmitter);
+        let condition = cx.condition(&entity, |_, _| false);
+        assert_eq!(condition.now_or_never(), None);
+
+        cx.read(|app| {
+            let id = entity.entity_id();
+            assert_eq!(app.observers.remove(&id).into_iter().count(), 0);
+            assert_eq!(app.release_listeners.remove(&id).into_iter().count(), 0);
+        });
+    }
 
     #[gpui::test]
     fn window_helpers_return_owned_contexts_and_pump_frames(cx: &mut TestAppContext) {
@@ -878,6 +1002,16 @@ mod tests {
     #[gpui::test]
     fn test_contexts_get_distinct_sessions(cx: &mut TestAppContext, other: &mut TestAppContext) {
         let new_app = cx.new_app();
+        assert_eq!(
+            cx.test_function_name(),
+            Some("test_contexts_get_distinct_sessions")
+        );
+        assert_eq!(new_app.test_function_name(), cx.test_function_name());
+        let standalone = cx.new_app_builder().with_seed(5).build();
+        assert!(!std::sync::Arc::ptr_eq(
+            standalone.foreground_executor().as_ref().scheduler(),
+            cx.foreground_executor().as_ref().scheduler()
+        ));
         let first = cx.foreground_executor().as_ref();
         let second = other.foreground_executor().as_ref();
         let third = new_app.foreground_executor().as_ref();
@@ -899,8 +1033,8 @@ mod tests {
     fn fallible_access_distinguishes_borrows_and_release() {
         use crate::AppAccessError;
 
-        let dispatcher = crate::TestDispatcher::new(0);
-        let platform = crate::platform::TestPlatform::new(dispatcher.foreground_executor());
+        let platform =
+            crate::platform::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let handle = crate::Application::with_platform(platform).run_embedded(|_| {});
         let weak = handle.to_async();
         handle
@@ -936,8 +1070,8 @@ mod tests {
 
     #[test]
     fn application_installs_callbacks_at_launch() {
-        let dispatcher = crate::TestDispatcher::new(0);
-        let platform = crate::platform::TestPlatform::new(dispatcher.foreground_executor());
+        let platform =
+            crate::platform::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let application = crate::Application::new_inaccessible(platform.clone());
         let text_system = application.text_system();
         let reopened = Rc::new(Cell::new(0));
@@ -968,8 +1102,7 @@ mod tests {
         struct Launched;
         impl crate::Global for Launched {}
 
-        let dispatcher = crate::TestDispatcher::new(0);
-        let executor = dispatcher.foreground_executor();
+        let executor = crate::test::new_scheduler(0).foreground().into();
         let platform = crate::platform::TestPlatform::new(executor);
         let handle = crate::Application::with_platform(platform).run_embedded(|cx| {
             cx.defer(|cx| cx.set_global(Launched));
@@ -1049,6 +1182,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn quit_runs_cleanup_before_flushing_pending_effects(cx: &mut TestAppContext) {
+        use crate::AppContext as _;
+
+        let released = Rc::new(Cell::new(false));
+        let entity = cx.new(|cx| {
+            let released = released.clone();
+            cx.on_release(move |_, _| released.set(true)).detach();
+        });
+        drop(entity);
+
+        cx.on_quit({
+            let released = released.clone();
+            move || assert!(!released.get())
+        });
+        cx.quit();
+        assert!(released.get());
+    }
+
+    #[gpui::test]
     fn explicit_quit_does_not_drain_other_apps_again(cx: &mut TestAppContext) {
         let mut other = cx.new_app();
         let clone = other.clone();
@@ -1066,6 +1218,33 @@ mod tests {
         assert!(!ran.get());
         cx.run_until_parked();
         assert!(ran.get());
+    }
+
+    #[gpui::test]
+    fn explicit_quit_during_access_defers_pending_cleanup(cx: &mut TestAppContext) {
+        let cleaned = Rc::new(Cell::new(false));
+        cx.on_quit({
+            let cleaned = cleaned.clone();
+            move || cleaned.set(true)
+        });
+        expect_test_shutdown(cx);
+
+        cx.update(|_| {
+            cx.quit();
+            assert!(!cleaned.get());
+        });
+        assert!(!cleaned.get());
+
+        let late_cleanup = Rc::new(Cell::new(false));
+        cx.on_quit({
+            let late_cleanup = late_cleanup.clone();
+            move || late_cleanup.set(true)
+        });
+        assert!(late_cleanup.get());
+        assert!(!cleaned.get());
+
+        cx.run_until_parked();
+        assert!(cleaned.get());
     }
 
     #[test]

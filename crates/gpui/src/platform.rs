@@ -214,7 +214,7 @@ impl Default for ActivationPolicy {
 pub(crate) use test::TestPlatform;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestPlatform, TestWindow, dispatcher::TestDispatcher};
+pub use test::{TestPlatform, TestWindow};
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -1697,6 +1697,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // endregion: Testing
 }
+
+/// Creates an optional renderer for each simulated window as it opens.
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub type HeadlessRendererFactory =
+    Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>>;
 
 /// A renderer for headless windows that can produce real rendered output.
 #[cfg(any(test, feature = "headless-renderer"))]

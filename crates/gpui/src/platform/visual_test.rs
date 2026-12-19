@@ -1,15 +1,14 @@
-//! Visual test platform that combines real rendering (macOs-only for now) with controllable TestDispatcher.
+//! Visual test platform that combines native macOS rendering with deterministic scheduling.
 //!
 //! This platform is used for visual tests that need:
 //! - Real rendering (e.g. Metal/compositor) for accurate screenshots
-//! - Deterministic task scheduling via TestDispatcher
+//! - Deterministic task scheduling via the test scheduler
 //! - Controllable time via `advance_clock`
 
 use crate::{
     ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
     PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
-    platform::test::request_quit,
+    PlatformWindow, Task, WindowAppearance, WindowParams, platform::test::request_quit,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -22,14 +21,13 @@ use std::{
     sync::Arc,
 };
 
-/// A platform that combines real Mac rendering with controllable TestDispatcher.
+/// A platform that combines native macOS rendering with deterministic scheduling.
 ///
 /// This allows visual tests to:
 /// - Render real UI via Metal for accurate screenshots
-/// - Control task scheduling deterministically via TestDispatcher
+/// - Control task scheduling using the application's executors
 /// - Advance simulated time for testing time-based behaviors (tooltips, animations, etc.)
 pub struct VisualTestPlatform {
-    dispatcher: TestDispatcher,
     foreground_executor: ForegroundExecutor,
     quit_callback: Rc<Cell<Option<Box<dyn FnMut() -> bool>>>>,
     platform: Rc<dyn Platform>,
@@ -40,24 +38,17 @@ pub struct VisualTestPlatform {
 impl VisualTestPlatform {
     /// Creates a new VisualTestPlatform with the given random seed.
     ///
-    /// The seed is used for deterministic random number generation in the TestDispatcher.
+    /// The seed controls the test scheduler's execution order.
     pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
-        let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = dispatcher.foreground_executor();
+        let foreground_executor = crate::test::new_scheduler(seed).foreground().into();
 
         Self {
-            dispatcher,
             foreground_executor,
             quit_callback: Default::default(),
             platform,
             clipboard: Mutex::new(None),
             find_pasteboard: Mutex::new(None),
         }
-    }
-
-    /// Returns a reference to the TestDispatcher for controlling task scheduling and time.
-    pub fn dispatcher(&self) -> &TestDispatcher {
-        &self.dispatcher
     }
 }
 
