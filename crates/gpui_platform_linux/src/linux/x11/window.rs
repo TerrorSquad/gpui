@@ -30,7 +30,9 @@ use x11rb::{
 
 use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{
+    X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, compositing_manager_running,
+};
 
 x11rb::atom_manager! {
     #[cfg_attr(test, derive(Default))]
@@ -230,6 +232,21 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
     }
 
     set
+}
+
+/// The visual for a new window: a transparent (32-bit ARGB) one only while a compositing
+/// manager runs. Without one the X server never blends the alpha channel, and some drivers
+/// present nothing into an ARGB window then (Mesa's lavapipe before 24.0 leaves it black).
+fn pick_visual(set: &VisualSet, compositing: bool) -> Visual {
+    let preferred = if compositing {
+        set.transparent.or(set.opaque)
+    } else {
+        set.opaque.or(set.transparent)
+    };
+    preferred.unwrap_or_else(|| {
+        log::warn!("Unable to find a TrueColor visual");
+        set.inherit
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -527,13 +544,8 @@ impl X11WindowState {
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
-        let visual = match visual_set.transparent {
-            Some(visual) => visual,
-            None => {
-                log::warn!("Unable to find a transparent visual",);
-                visual_set.inherit
-            }
-        };
+        let compositing = compositing_manager_running(xcb, x_screen_index);
+        let visual = pick_visual(&visual_set, compositing);
         log::info!("Using {:?}", visual);
 
         let colormap = if visual.colormap != 0 {
@@ -2243,6 +2255,29 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 mod tests {
     use super::*;
     use gpui::size;
+
+    #[test]
+    fn transparent_visual_only_while_compositing() {
+        let visual = |id| Visual {
+            id,
+            colormap: 0,
+            depth: 24,
+        };
+        let set = |opaque, transparent| VisualSet {
+            inherit: visual(1),
+            opaque,
+            transparent,
+            root: 0,
+            black_pixel: 0,
+        };
+        let both = set(Some(visual(2)), Some(visual(3)));
+        assert_eq!(pick_visual(&both, true).id, 3);
+        assert_eq!(pick_visual(&both, false).id, 2);
+        // whichever there is, else the root window's
+        assert_eq!(pick_visual(&set(Some(visual(2)), None), true).id, 2);
+        assert_eq!(pick_visual(&set(None, Some(visual(3))), false).id, 3);
+        assert_eq!(pick_visual(&set(None, None), true).id, 1);
+    }
 
     #[test]
     fn min_size_hint_is_in_device_pixels() {
