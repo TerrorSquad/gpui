@@ -48,7 +48,7 @@ pub trait TestBackgroundExecutorExt {
 }
 
 #[track_caller]
-fn scheduler(executor: &BackgroundExecutor) -> &TestScheduler {
+pub(crate) fn scheduler(executor: &BackgroundExecutor) -> &TestScheduler {
     executor
         .as_ref()
         .scheduler()

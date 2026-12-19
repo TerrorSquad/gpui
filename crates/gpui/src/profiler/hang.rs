@@ -1808,7 +1808,7 @@ mod tests {
     /// it directly, unlike `advance_clock`, doesn't run any tasks, so views
     /// and handlers can use it to simulate taking time.
     fn test_clock(cx: &TestAppContext) -> Arc<TestClock> {
-        cx.dispatcher.scheduler().clock()
+        crate::test::scheduler(cx.background_executor()).clock()
     }
 
     struct Injection {

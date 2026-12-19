@@ -15,8 +15,8 @@ use hdrhistogram::Histogram;
 use crate::{
     AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
     BackgroundExecutor, Bounds, Context, Empty, Entity, ForegroundExecutor, GpuStats,
-    GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render,
-    Size, Task, ThreadedDispatcher, Window, WindowBounds, WindowContext, WindowOptions,
+    GpuStatsUnsupported, Pixels, PlatformHeadlessRenderer, PlatformTextSystem, Render, Size, Task,
+    ThreadedDispatcher, Window, WindowBounds, WindowContext, WindowOptions,
     platform::TestPlatform,
     profiler::{
         self, FrameEvent, FrameTimingCollector,
@@ -595,8 +595,6 @@ where
 pub struct BenchAppContext<'a, 'measurement> {
     app: ApplicationHandle,
     platform: Rc<TestPlatform>,
-    background_executor: BackgroundExecutor,
-    foreground_executor: ForegroundExecutor,
     dispatcher: Arc<ThreadedDispatcher>,
     benchmark_name: Option<&'static str>,
     bencher: Rc<RefCell<Option<&'a mut criterion::Bencher<'measurement, BenchMeasurement>>>>,
@@ -633,8 +631,6 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
-        let foreground_executor = platform.foreground_executor();
-        let background_executor = foreground_executor.background_executor();
         // Benchmark setup must not make accidental network requests. The
         // production `BlockedHttpClient` reports them without enabling a
         // configurable test double through `test-support`.
@@ -648,8 +644,6 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         Self {
             app,
             platform,
-            background_executor,
-            foreground_executor,
             dispatcher,
             benchmark_name,
             bencher: Rc::new(RefCell::new(Some(bencher))),
@@ -664,12 +658,12 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
     /// Returns the background executor used by this benchmark app.
     pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
+        self.app.background_executor()
     }
 
     /// Returns the foreground executor used by this benchmark app.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
+        self.app.foreground_executor()
     }
 
     /// Updates the app and flushes synchronous GPUI effects afterward.
@@ -824,7 +818,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let bencher = self.take_bencher(benchmark_kind);
         let mut setup_context = self.clone();
         let mut benchmark_context = self.clone();
-        let foreground_executor = self.foreground_executor.clone();
+        let foreground_executor = self.foreground_executor();
         let report = self.report.clone();
         report.metrics.discard_pending();
         let iterations = std::cell::Cell::new(0);
@@ -1127,11 +1121,8 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         });
         self.run_until_idle();
 
-        let dispatcher = &self.dispatcher;
-
         drop(self.app);
-        drop(self.foreground_executor);
-
+        let dispatcher = &self.dispatcher;
         for _ in 0..100 {
             if dispatcher.cancel_pending_timers() == 0 {
                 return;

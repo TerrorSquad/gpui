@@ -5,9 +5,9 @@ mod platform;
 mod window;
 
 use display::TestDisplay;
-pub(crate) use platform::TestPlatform;
+pub use platform::TestPlatform;
 use std::{cell::Cell, rc::Rc};
-pub(crate) use window::TestWindow;
+pub use window::TestWindow;
 
 pub(super) fn request_quit(
     executor: &crate::ForegroundExecutor,

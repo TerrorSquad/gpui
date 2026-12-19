@@ -9387,7 +9387,7 @@ mod tests {
         // connected. App learns about the display before the window's
         // observers run, and the platform's later notification changes
         // nothing.
-        cx.test_platform()
+        cx.platform()
             .connect_display(DisplayId(2), Some(one_hundred_twenty_hertz));
         test_window.simulate_move_to_display(DisplayId(2));
         assert_eq!(
@@ -9395,14 +9395,15 @@ mod tests {
             [(Some(DisplayId(2)), Some(one_hundred_twenty_hertz))]
         );
         assert_eq!(display_events.take(), [DisplayEvent::Added(DisplayId(2))]);
-        cx.simulate_display_refresh_interval_change(DisplayId(2), Some(one_hundred_twenty_hertz));
+        cx.platform()
+            .simulate_display_refresh_interval_change(DisplayId(2), Some(one_hundred_twenty_hertz));
         assert!(window_notifications.borrow().is_empty());
 
         // Platforms may report a move that isn't one.
         test_window.simulate_move_to_display(DisplayId(2));
         assert!(window_notifications.borrow().is_empty());
 
-        cx.simulate_display_refresh_interval_change(
+        cx.platform().simulate_display_refresh_interval_change(
             DisplayId(2),
             Some(one_hundred_forty_four_hertz),
         );
@@ -9412,8 +9413,9 @@ mod tests {
         );
 
         // Changes to a display the window isn't on don't notify it.
-        cx.simulate_display_refresh_interval_change(DisplayId(1), Some(one_hundred_twenty_hertz));
-        cx.simulate_display_removed(DisplayId(1));
+        cx.platform()
+            .simulate_display_refresh_interval_change(DisplayId(1), Some(one_hundred_twenty_hertz));
+        cx.platform().simulate_display_removed(DisplayId(1));
         assert!(window_notifications.borrow().is_empty());
 
         assert_eq!(
@@ -9471,10 +9473,10 @@ mod tests {
         };
 
         // Removing and re-adding the same simulated display keeps its UUID.
-        cx.simulate_display_added(second_id, None);
+        cx.platform().simulate_display_added(second_id, None);
         let original_uuid = display_uuid(cx, second_id);
-        cx.simulate_display_removed(second_id);
-        cx.simulate_display_added(second_id, None);
+        cx.platform().simulate_display_removed(second_id);
+        cx.platform().simulate_display_added(second_id, None);
         assert_eq!(original_uuid, display_uuid(cx, second_id));
 
         let moved_to = Rc::new(RefCell::new(Vec::new()));
@@ -9614,7 +9616,10 @@ mod tests {
             .unwrap();
 
         let new_size = size(px(400.), px(300.));
-        cx.simulate_window_resize(window.into(), new_size);
+        cx.platform()
+            .window(window.into())
+            .unwrap()
+            .simulate_resize(new_size);
 
         let opened_window = opened_window
             .take()
@@ -10136,13 +10141,14 @@ mod tests {
             (1.25, size(px(640.), px(480.))),
             (2.0, size(px(1024.), px(768.))),
         ] {
-            cx.simulate_window_scale_factor_change(handle, scale_factor);
+            let mut platform_window = cx.platform().window(handle).unwrap();
+            platform_window.simulate_scale_factor_change(scale_factor);
             assert_eq!(
                 window_state(&mut cx),
                 (scale_factor, expected_bounds, expected_bounds.size)
             );
 
-            cx.simulate_window_resize(handle, resized_size);
+            platform_window.simulate_resize(resized_size);
             expected_bounds.size = resized_size;
             assert_eq!(
                 window_state(&mut cx),
@@ -10190,7 +10196,10 @@ mod tests {
         window
             .update(cx, |_, window, _| window.toggle_fullscreen())
             .unwrap();
-        cx.simulate_window_resize(handle, resized_size);
+        cx.platform()
+            .window(handle)
+            .unwrap()
+            .simulate_resize(resized_size);
         cx.run_until_parked();
         assert_eq!(window_state(cx), (false, resized_size, resized_size));
     }
@@ -11737,8 +11746,9 @@ mod tests {
 
     fn test_paint_at_scales(cx: &mut TestAppContext, paint: impl Fn(&mut Window) + 'static) {
         let window = cx.add_window(move |_, _| PaintTestView(Rc::new(paint)));
+        let mut platform_window = cx.platform().window(window.into()).unwrap();
         for scale in [1., 1.25, 1.5, 2., 3.] {
-            cx.simulate_window_scale_factor_change(window.into(), scale);
+            platform_window.simulate_scale_factor_change(scale);
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
@@ -11963,7 +11973,8 @@ mod tests {
                 Some([Keystroke::parse("shift").expect("valid keystroke")].as_slice())
             );
         });
-        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.background_executor()
+            .advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -12012,7 +12023,7 @@ mod tests {
         };
         cx.simulate_modifiers_change(shift);
         cx.simulate_modifiers_change(Modifiers::default());
-        cx.background_executor
+        cx.background_executor()
             .advance_clock(Duration::from_millis(500));
         cx.update(|window, cx| {
             assert!(window.has_pending_keystrokes());
@@ -12024,7 +12035,8 @@ mod tests {
             assert!(!window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 1);
         });
-        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.background_executor()
+            .advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -12485,7 +12497,7 @@ mod tests {
             assert!(cx.has_active_drag());
             // Asserted here because leaving this update flushes effects, which paints a frame.
             assert_eq!(
-                cursor_observer.test_platform().cursor_style(),
+                cursor_observer.platform().cursor_style(),
                 CursorStyle::ResizeColumn
             );
 
@@ -12506,7 +12518,7 @@ mod tests {
             "failed to run drag: {update_result:?}"
         );
         assert_eq!(
-            cursor_observer.test_platform().cursor_style(),
+            cursor_observer.platform().cursor_style(),
             CursorStyle::IBeam
         );
     }
@@ -13098,7 +13110,8 @@ mod tests {
             }))
         });
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.background_executor()
+            .advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),

@@ -146,7 +146,7 @@ pub use app::{
     CountingAllocator, MetricReport, bench_platform,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use app::{HeadlessAppContext, TestApp, TestAppContext, TestAppWindow, VisualTestContext};
+pub use app::{TestAppBuilder, TestAppContext, VisualTestContext};
 pub use asset_cache::{Asset, AssetLogger, Resource, hash};
 pub use assets::{
     AnyImageCache, AssetSource, BgraImage, DefaultImageDecoder, Image, ImageAssetLoader,
@@ -248,8 +248,6 @@ pub use path::{
 pub use platform::ActivationPolicy;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
-#[cfg(any(test, feature = "test-support"))]
-pub use platform::TestDispatcher;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use platform::ThreadedDispatcher;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
@@ -288,6 +286,8 @@ pub use platform::{GpuStats, GpuStatsUnsupported};
 pub use platform::{OwnedMenu, OwnedMenuItem, OwnedOsMenu};
 #[doc(inline)]
 pub use platform::{RunnableVariant, TimerResolutionGuard};
+#[cfg(any(test, feature = "test-support"))]
+pub use platform::{TestDispatcher, TestPlatform, TestWindow};
 pub use profiler::{
     ActionStatistics, ActionTiming, ActiveTiming, GLOBAL_THREAD_TIMINGS, GlobalThreadTimings,
     GuardedTaskTimings, ProfilingCollector, SerializedLocation, SerializedTaskTiming,

@@ -1,18 +1,18 @@
 use crate::{
     Action, AnyWindowHandle, App, AppAccessError, AppContext, Application, ApplicationHandle,
-    AssetSource, AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, ClipboardItem,
-    Decorations, DisplayId, Element, Empty, EventEmitter, ForegroundExecutor, Global,
-    GlobalContext, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
-    Render, Result, SharedString, Size, SystemNotification, SystemNotificationResponse, Task,
-    TestBackgroundExecutorExt as _, TestDispatcher, TextSystem, Window, WindowBounds,
-    WindowContext, WindowHandle, WindowOptions, WindowVisibility,
+    AssetSource, AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, Element, Empty,
+    EventEmitter, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, Pixels, Platform, PlatformHeadlessRenderer,
+    PlatformTextSystem, Point, Render, Result, Size, Task, TestBackgroundExecutorExt as _,
+    TestDispatcher, TextSystem, Window, WindowBounds, WindowContext, WindowHandle, WindowOptions,
+    WindowVisibility,
+    app::test_input,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
-use futures::{Stream, StreamExt, channel::oneshot};
+use futures::{Stream, StreamExt};
 
-use std::{cell::RefCell, future::Future, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
 pub(super) struct TestRuntime<P> {
     pub(super) app: ApplicationHandle,
@@ -31,16 +31,6 @@ impl<P: Platform + 'static> TestRuntime<P> {
             app: application.run_embedded(|_| {}),
             cleanup: RefCell::new(Some(Vec::new())),
         }
-    }
-}
-
-impl TestRuntime<TestPlatform> {
-    pub(super) fn simulated(
-        dispatcher: &TestDispatcher,
-        assets: Arc<dyn AssetSource>,
-        build_platform: impl FnOnce(ForegroundExecutor) -> Rc<TestPlatform>,
-    ) -> Self {
-        Self::start(build_platform(dispatcher.foreground_executor()), assets)
     }
 }
 
@@ -94,17 +84,68 @@ pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
+/// Configures a standalone simulated application. Each window can optionally
+/// create its own renderer for screenshot capture.
+pub struct TestAppBuilder {
+    seed: Option<u64>,
+    assets: Arc<dyn AssetSource>,
+    text_system: Arc<dyn PlatformTextSystem>,
+    renderer_factory: Option<Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
+}
+
+impl TestAppBuilder {
+    /// Overrides the scheduler seed (otherwise `SEED`, falling back to zero).
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    /// Supplies assets to the embedded application.
+    pub fn with_assets(mut self, assets: Arc<dyn AssetSource>) -> Self {
+        self.assets = assets;
+        self
+    }
+
+    /// Replaces the default no-op text system.
+    pub fn with_text_system(mut self, text_system: Arc<dyn PlatformTextSystem>) -> Self {
+        self.text_system = text_system;
+        self
+    }
+
+    /// Creates a headless renderer when a window opens.
+    pub fn with_renderer_factory(
+        mut self,
+        factory: impl Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>> + 'static,
+    ) -> Self {
+        self.renderer_factory = Some(Box::new(factory));
+        self
+    }
+
+    /// Starts a standalone application on its own deterministic scheduler.
+    pub fn build(self) -> TestAppContext {
+        let seed = self
+            .seed
+            .or_else(|| std::env::var("SEED").ok()?.parse().ok())
+            .unwrap_or(0);
+        let executor = TestDispatcher::new(seed).foreground_executor();
+        self.start(executor, None)
+    }
+
+    fn start(self, executor: ForegroundExecutor, fn_name: Option<&'static str>) -> TestAppContext {
+        let platform =
+            TestPlatform::with_platform(executor, self.text_system, self.renderer_factory);
+        TestAppContext {
+            runtime: Rc::new(TestRuntime::start(platform, self.assets)),
+            fn_name,
+        }
+    }
+}
+
 /// A context for driving an embedded application with a deterministic scheduler.
 /// `#[gpui::test]` calls [`Self::quit`] at teardown. Manually created apps
 /// shut down when their last context drops or when explicitly quit.
 #[derive(Clone)]
 pub struct TestAppContext {
-    #[doc(hidden)]
-    pub background_executor: BackgroundExecutor,
-    #[doc(hidden)]
-    pub foreground_executor: ForegroundExecutor,
-    #[doc(hidden)]
-    pub dispatcher: TestDispatcher,
     runtime: Rc<TestRuntime<TestPlatform>>,
     fn_name: Option<&'static str>,
 }
@@ -125,20 +166,25 @@ impl TestAppContext {
         &self.runtime.app
     }
 
-    /// Sets the raster decoder for subsequent loads without evicting cached images.
-    pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
-        self.update(|cx| cx.set_image_decoder(decoder));
+    /// Returns the simulated platform used by this test's application.
+    pub fn platform(&self) -> &TestPlatform {
+        &self.runtime.platform
     }
 
-    /// Sets the runtime identity used by this test's application.
-    pub fn set_platform_info(&mut self, platform_info: crate::PlatformInfo) {
-        self.test_platform().set_platform_info(platform_info);
+    /// Configures a standalone application with optional real assets, text and rendering.
+    pub fn builder() -> TestAppBuilder {
+        TestAppBuilder {
+            seed: None,
+            assets: Arc::new(()),
+            text_system: Arc::new(crate::NoopTextSystem),
+            renderer_factory: None,
+        }
     }
 
     /// Creates an app with its own foreground session on the given dispatcher's scheduler.
     /// Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
-        Self::build_with_platform(&dispatcher, fn_name, TestPlatform::new)
+        Self::builder().start(dispatcher.new_session_executor(), fn_name)
     }
 
     /// Creates an independent test app backed by the provided platform text system.
@@ -147,35 +193,9 @@ impl TestAppContext {
         fn_name: Option<&'static str>,
         platform_text_system: Arc<dyn PlatformTextSystem>,
     ) -> Self {
-        Self::build_with_platform(&dispatcher, fn_name, |executor| {
-            TestPlatform::with_text_system(executor, platform_text_system)
-        })
-    }
-
-    fn build_with_platform(
-        dispatcher: &TestDispatcher,
-        fn_name: Option<&'static str>,
-        build_platform: impl FnOnce(ForegroundExecutor) -> Rc<TestPlatform>,
-    ) -> Self {
-        let dispatcher = dispatcher.new_session();
-        let runtime = Rc::new(TestRuntime::simulated(
-            &dispatcher,
-            Arc::new(()),
-            build_platform,
-        ));
-
-        Self {
-            background_executor: runtime.app.background_executor().clone(),
-            foreground_executor: runtime.app.foreground_executor().clone(),
-            dispatcher,
-            runtime,
-            fn_name,
-        }
-    }
-
-    /// Disables accessibility for subsequently created test windows.
-    pub fn disable_accessibility(&mut self) {
-        self.update(App::disable_accessibility);
+        Self::builder()
+            .with_text_system(platform_text_system)
+            .start(dispatcher.new_session_executor(), fn_name)
     }
 
     /// Create a single TestAppContext, for non-multi-client tests
@@ -189,29 +209,23 @@ impl TestAppContext {
         self.fn_name
     }
 
-    /// Checks whether there have been any new path prompts received by the platform.
-    pub fn did_prompt_for_new_path(&self) -> bool {
-        self.test_platform().did_prompt_for_new_path()
-    }
-
-    /// Returns the number of active idle sleep prevention tokens.
-    pub fn active_idle_sleep_preventions(&self) -> usize {
-        self.test_platform().active_idle_sleep_preventions()
-    }
-
-    /// Sets the delay for subsequent idle sleep prevention acquisitions.
-    pub fn set_idle_sleep_prevention_delay(&self, delay: Duration) {
-        self.test_platform().set_idle_sleep_prevention_delay(delay);
-    }
-
-    /// Makes subsequent idle sleep prevention acquisitions fail or succeed.
-    pub fn set_idle_sleep_prevention_fails(&self, fails: bool) {
-        self.test_platform().set_idle_sleep_prevention_fails(fails);
-    }
-
     /// Creates a separate app with its own foreground session on the same scheduler.
     pub fn new_app(&self) -> TestAppContext {
-        Self::build_with_platform(&self.dispatcher, self.fn_name, TestPlatform::new)
+        Self::builder().start(self.new_session_executor(), self.fn_name)
+    }
+
+    /// Creates a separate app on the same scheduler with a custom text system.
+    pub fn new_app_with_text_system(&self, text_system: Arc<dyn PlatformTextSystem>) -> Self {
+        Self::builder()
+            .with_text_system(text_system)
+            .start(self.new_session_executor(), self.fn_name)
+    }
+
+    fn new_session_executor(&self) -> ForegroundExecutor {
+        let executor = self.background_executor();
+        let session = crate::test::scheduler(executor).allocate_session_id();
+        gpui_scheduler::LocalExecutor::for_session(executor.as_ref().scheduler().clone(), session)
+            .into()
     }
 
     /// Runs cleanup and requests shutdown once across all clones. If called
@@ -230,20 +244,19 @@ impl TestAppContext {
         f();
     }
 
-    /// Schedules all windows to be redrawn.
-    pub fn refresh(&mut self) -> Result<()> {
-        self.update(App::refresh_windows);
-        Ok(())
-    }
-
     /// Returns an executor (for running tasks in the background)
     pub fn executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
+        self.background_executor().clone()
+    }
+
+    /// Returns the application's background executor without cloning it.
+    pub fn background_executor(&self) -> &BackgroundExecutor {
+        self.application_handle().background_executor()
     }
 
     /// Returns an executor (for running tasks on the main thread)
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
+        self.application_handle().foreground_executor()
     }
 
     /// Gives you an `&mut App` for the duration of the closure
@@ -254,6 +267,26 @@ impl TestAppContext {
     /// Gives you an `&App` for the duration of the closure
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
         self.application_handle().read(f)
+    }
+
+    /// Returns whether the application has a global of type `G`.
+    pub fn has_global<G: Global>(&self) -> bool {
+        self.read(App::has_global::<G>)
+    }
+
+    /// Reads a global if it exists.
+    pub fn try_read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> Option<R> {
+        self.read(|app| Some(read(app.try_global()?, app)))
+    }
+
+    /// Sets or replaces a global.
+    pub fn set_global<G: Global>(&mut self, global: G) {
+        self.update(|app| app.set_global(global))
+    }
+
+    /// Updates an existing global. Panics if the global is absent.
+    pub fn update_global<G: Global, R>(&mut self, update: impl FnOnce(&mut G, &mut App) -> R) -> R {
+        self.update(|app| app.update_global(update))
     }
 
     /// Opens a window sized to the simulated display.
@@ -322,171 +355,6 @@ impl TestAppContext {
         self.runtime.app.text_system()
     }
 
-    /// Simulates writing to the platform clipboard
-    pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.test_platform().write_to_clipboard(item)
-    }
-
-    /// Simulates reading from the platform clipboard.
-    /// This will return the most recent value from `write_to_clipboard`.
-    pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.test_platform().read_from_clipboard()
-    }
-
-    /// Simulates choosing a File in the platform's "Open" dialog.
-    pub fn simulate_new_path_selection(
-        &self,
-        select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
-    ) {
-        self.test_platform()
-            .simulate_new_path_selection(select_path);
-    }
-
-    /// Simulates responding to a `prompt_for_paths` ("Open") dialog.
-    pub fn simulate_path_prompt_response(
-        &self,
-        select_paths: impl FnOnce(&crate::PathPromptOptions) -> Option<Vec<std::path::PathBuf>>,
-    ) {
-        self.test_platform()
-            .simulate_path_prompt_response(select_paths);
-    }
-
-    /// Returns true if there's a path selection dialog pending.
-    pub fn did_prompt_for_paths(&self) -> bool {
-        self.test_platform().did_prompt_for_paths()
-    }
-
-    /// Simulates clicking a button in an platform-level alert dialog.
-    #[track_caller]
-    pub fn simulate_prompt_answer(&self, button: &str) {
-        self.test_platform().simulate_prompt_answer(button);
-    }
-
-    /// Returns true if there's an alert dialog open.
-    pub fn has_pending_prompt(&self) -> bool {
-        self.test_platform().has_pending_prompt()
-    }
-
-    /// Returns true if there's an alert dialog open.
-    pub fn pending_prompt(&self) -> Option<(String, String)> {
-        self.test_platform().pending_prompt()
-    }
-
-    /// Returns the last URL opened via `cx.open_url()`.
-    pub fn opened_url(&self) -> Option<String> {
-        self.test_platform().opened_url()
-    }
-
-    /// The path that was opened with cx.open_with_system() during this test.
-    pub fn opened_path(&self) -> Option<PathBuf> {
-        self.test_platform().opened_path()
-    }
-
-    /// Returns the application identity configured during this test.
-    pub fn app_identity(&self) -> Option<(SharedString, SharedString)> {
-        self.test_platform().app_identity()
-    }
-
-    /// Returns all system notifications shown during this test, in order.
-    pub fn shown_system_notifications(&self) -> Vec<SystemNotification> {
-        self.test_platform().shown_system_notifications()
-    }
-
-    /// Returns the system notifications currently delivered by the test platform.
-    pub fn delivered_system_notifications(&self) -> Vec<SystemNotification> {
-        self.test_platform().delivered_system_notifications()
-    }
-
-    /// Returns the tags of all system notifications dismissed during this test, in order.
-    pub fn dismissed_system_notifications(&self) -> Vec<SharedString> {
-        self.test_platform().dismissed_system_notifications()
-    }
-
-    /// Simulates the user activating a system notification.
-    pub fn simulate_system_notification_response(&self, response: SystemNotificationResponse) {
-        self.test_platform()
-            .simulate_system_notification_response(response);
-    }
-
-    /// Simulates the user resizing the window to the new size.
-    pub fn simulate_window_resize(&self, window_handle: AnyWindowHandle, size: Size<Pixels>) {
-        self.test_window(window_handle).simulate_resize(size);
-    }
-
-    /// Simulates a change in whether the platform is presenting the window.
-    pub fn simulate_window_visibility_change(
-        &self,
-        window_handle: AnyWindowHandle,
-        visibility: WindowVisibility,
-    ) {
-        self.test_window(window_handle)
-            .simulate_visibility_change(visibility);
-    }
-
-    /// Simulates the platform changing how the window is decorated.
-    pub fn simulate_window_decorations_change(
-        &self,
-        window_handle: AnyWindowHandle,
-        decorations: Decorations,
-    ) {
-        self.test_window(window_handle)
-            .simulate_decorations_change(decorations);
-    }
-
-    /// Simulates connecting a display.
-    pub fn simulate_display_added(
-        &self,
-        display_id: DisplayId,
-        refresh_interval: Option<std::time::Duration>,
-    ) {
-        self.test_platform()
-            .simulate_display_added(display_id, refresh_interval);
-    }
-
-    pub(crate) fn test_platform(&self) -> &TestPlatform {
-        &self.runtime.platform
-    }
-
-    /// Simulates disconnecting a display.
-    pub fn simulate_display_removed(&self, display_id: DisplayId) {
-        self.test_platform().simulate_display_removed(display_id);
-    }
-
-    /// Simulates a connected display changing its refresh interval.
-    pub fn simulate_display_refresh_interval_change(
-        &self,
-        display_id: DisplayId,
-        refresh_interval: Option<std::time::Duration>,
-    ) {
-        self.test_platform()
-            .simulate_display_refresh_interval_change(display_id, refresh_interval);
-    }
-
-    /// Simulates visible viewport changes without resizing the window's layout area.
-    pub fn simulate_window_visual_viewport_change(
-        &self,
-        window_handle: AnyWindowHandle,
-        bounds: Bounds<Pixels>,
-    ) {
-        self.test_window(window_handle)
-            .simulate_visual_viewport_change(bounds);
-    }
-
-    /// Simulates the window moving to a display with a different scale factor.
-    pub fn simulate_window_scale_factor_change(
-        &self,
-        window_handle: AnyWindowHandle,
-        scale_factor: f32,
-    ) {
-        self.test_window(window_handle)
-            .simulate_scale_factor_change(scale_factor);
-    }
-
-    /// Receives the executable path and arguments from the next restart request.
-    pub fn expect_restart(&self) -> oneshot::Receiver<(Option<PathBuf>, Vec<std::ffi::OsString>)> {
-        self.test_platform().expect_restart()
-    }
-
     /// Returns all windows open in the test.
     pub fn windows(&self) -> Vec<AnyWindowHandle> {
         self.read(App::windows)
@@ -499,7 +367,7 @@ impl TestAppContext {
         Fut: Future<Output = R> + 'static,
         R: 'static,
     {
-        self.foreground_executor.spawn(f(self.to_async()))
+        self.foreground_executor().spawn(f(self.to_async()))
     }
 
     /// Runs synchronous work on the test thread by default. If the closure must
@@ -510,33 +378,7 @@ impl TestAppContext {
         &self,
         work: impl FnOnce() -> R + Send + 'static,
     ) -> Task<R> {
-        self.background_executor.spawn_blocking(work)
-    }
-
-    /// true if the given global is defined
-    pub fn has_global<G: Global>(&self) -> bool {
-        self.read(App::has_global::<G>)
-    }
-
-    /// runs the given closure with a reference to the global
-    /// panics if `has_global` would return false.
-    pub fn read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> R {
-        self.application_handle().read_global(read)
-    }
-
-    /// runs the given closure with a reference to the global (if set)
-    pub fn try_read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> Option<R> {
-        self.read(|cx| Some(read(cx.try_global()?, cx)))
-    }
-
-    /// sets the global in this context.
-    pub fn set_global<G: Global>(&mut self, global: G) {
-        self.update(|cx| cx.set_global(global))
-    }
-
-    /// updates the global in this context. (panics if `has_global` would return false)
-    pub fn update_global<G: Global, R>(&mut self, update: impl FnOnce(&mut G, &mut App) -> R) -> R {
-        self.update(|cx| cx.update_global(update))
+        self.background_executor().spawn_blocking(work)
     }
 
     /// Returns an `AsyncApp` which can be used to run tasks that expect to be on a background
@@ -549,7 +391,7 @@ impl TestAppContext {
     /// tasks started by those frames. Follow-up frames wait for the next call.
     /// Use `cx.executor().run_until_parked()` to drain tasks without a display tick.
     pub fn run_until_parked(&self) {
-        self.test_platform().run_until_parked();
+        self.platform().run_until_parked();
     }
 
     /// Simulate dispatching an action to the currently focused node in the window.
@@ -570,28 +412,16 @@ impl TestAppContext {
     /// and runs the background executor until it's parked.
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
         let os = self.read(|cx| cx.platform_info().os);
-        for keystroke in keystrokes
-            .split(' ')
-            .map(|source| Keystroke::parse_with_os(source, os))
-            .map(Result::unwrap)
-        {
+        for keystroke in test_input::keystrokes(keystrokes, os) {
             self.dispatch_keystroke(window, keystroke);
         }
 
         self.run_until_parked()
     }
 
-    /// simulate_input takes a string of text to type.
-    /// cx.simulate_input("abc")
-    /// will type abc into your current editor
-    /// This will also run the background executor until it's parked.
+    /// Types literal text one character at a time, then drives a display tick.
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
-        let os = self.read(|cx| cx.platform_info().os);
-        for keystroke in input
-            .split("")
-            .map(|source| Keystroke::parse_with_os(source, os))
-            .map(Result::unwrap)
-        {
+        for keystroke in test_input::text(input) {
             self.dispatch_keystroke(window, keystroke);
         }
 
@@ -608,9 +438,7 @@ impl TestAppContext {
 
     /// Returns the `TestWindow` backing the given handle.
     pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
-        self.test_platform()
-            .window(window)
-            .expect("window not found")
+        self.platform().window(window).expect("window not found")
     }
 
     /// Returns a stream of notifications whenever the Entity is updated.
@@ -683,12 +511,6 @@ impl TestAppContext {
             .await
             .unwrap();
     }
-
-    /// Set a name for this App.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_name(&mut self, name: &'static str) {
-        self.update(|cx| cx.set_name(name))
-    }
 }
 
 use derive_more::{Deref, DerefMut};
@@ -720,11 +542,6 @@ impl VisualTestContext {
             cx: cx.clone(),
             window,
         }
-    }
-
-    /// Drain ready tasks and deliver one display tick, as in [`TestAppContext::run_until_parked`].
-    pub fn run_until_parked(&self) {
-        self.cx.run_until_parked();
     }
 
     /// Dispatch the action to the currently focused node.
@@ -772,11 +589,7 @@ impl VisualTestContext {
         button: impl Into<Option<MouseButton>>,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(MouseMoveEvent {
-            position,
-            modifiers,
-            pressed_button: button.into(),
-        })
+        self.simulate_event(test_input::mouse_move(position, button.into(), modifiers))
     }
 
     /// Simulate a mouse down event to the given point
@@ -786,13 +599,7 @@ impl VisualTestContext {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(MouseDownEvent {
-            position,
-            modifiers,
-            button,
-            click_count: 1,
-            first_mouse: false,
-        })
+        self.simulate_event(test_input::mouse_down(position, button, modifiers))
     }
 
     /// Simulate a mouse up event to the given point
@@ -802,28 +609,23 @@ impl VisualTestContext {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(MouseUpEvent {
-            position,
-            modifiers,
-            button,
-            click_count: 1,
-        })
+        self.simulate_event(test_input::mouse_up(position, button, modifiers))
     }
 
     /// Simulate a primary mouse click at the given point
     pub fn simulate_click(&mut self, position: Point<Pixels>, modifiers: Modifiers) {
-        self.simulate_event(MouseDownEvent {
+        self.simulate_mouse_down(position, MouseButton::Left, modifiers);
+        self.simulate_mouse_up(position, MouseButton::Left, modifiers);
+    }
+
+    /// Simulates a precise pointer scroll, as from a trackpad.
+    pub fn simulate_scroll(&mut self, position: Point<Pixels>, delta: Point<Pixels>) {
+        self.simulate_event(crate::ScrollEvent {
             position,
-            modifiers,
-            button: MouseButton::Left,
-            click_count: 1,
-            first_mouse: false,
-        });
-        self.simulate_event(MouseUpEvent {
-            position,
-            modifiers,
-            button: MouseButton::Left,
-            click_count: 1,
+            delta: crate::ScrollDelta::Pixels(delta),
+            modifiers: Modifiers::default(),
+            touch_phase: crate::TouchPhase::Moved,
+            source: crate::ScrollSource::Pointer,
         });
     }
 
@@ -845,17 +647,19 @@ impl VisualTestContext {
 
     /// Simulates the user resizing the window to the new size.
     pub fn simulate_resize(&self, size: Size<Pixels>) {
-        self.simulate_window_resize(self.window, size)
+        self.test_window(self.window).simulate_resize(size)
     }
 
     /// Simulates a change in whether the platform is presenting this window.
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
-        self.simulate_window_visibility_change(self.window, visibility);
+        self.test_window(self.window)
+            .simulate_visibility_change(visibility);
     }
 
     /// Simulates the window moving to a display with a different scale factor.
     pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
-        self.simulate_window_scale_factor_change(self.window, scale_factor)
+        self.test_window(self.window)
+            .simulate_scale_factor_change(scale_factor)
     }
 
     /// Returns the bounds of the element with the given debug selector.
@@ -891,14 +695,14 @@ impl VisualTestContext {
     /// Deliver a pending frame before platform input so hit testing uses the
     /// latest layout. Drain ready work and a display tick after dispatch.
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        self.test_platform()
+        self.platform()
             .simulate_event(self.window, event.to_platform_input());
     }
 
     /// Simulates the user blurring the window.
     pub fn deactivate_window(&mut self) {
-        if Some(self.window) == self.test_platform().active_window() {
-            self.test_platform().set_active_window(None)
+        if Some(self.window) == self.platform().active_window() {
+            self.platform().set_active_window(None)
         }
         self.run_until_parked();
     }
@@ -1058,11 +862,14 @@ mod tests {
     #[gpui::test]
     fn cloned_context_keeps_its_session(cx: &mut TestAppContext) {
         let mut clone = cx.clone();
-        assert_eq!(clone.dispatcher.session_id(), cx.dispatcher.session_id());
-        assert_eq!(
-            cx.foreground_executor().as_ref().session_id(),
-            cx.dispatcher.session_id(),
-        );
+        assert!(std::ptr::eq(
+            clone.foreground_executor(),
+            cx.foreground_executor()
+        ));
+        assert!(std::ptr::eq(
+            clone.background_executor(),
+            cx.background_executor()
+        ));
         cx.read(|app| clone.read(|cloned_app| assert!(std::ptr::eq(app, cloned_app))));
         expect_test_shutdown(&mut clone);
         drop(clone);
@@ -1071,16 +878,17 @@ mod tests {
     #[gpui::test]
     fn test_contexts_get_distinct_sessions(cx: &mut TestAppContext, other: &mut TestAppContext) {
         let new_app = cx.new_app();
-        assert_ne!(other.dispatcher.session_id(), cx.dispatcher.session_id());
-        assert_ne!(new_app.dispatcher.session_id(), cx.dispatcher.session_id());
-        assert_ne!(
-            new_app.dispatcher.session_id(),
-            other.dispatcher.session_id()
-        );
+        let first = cx.foreground_executor().as_ref();
+        let second = other.foreground_executor().as_ref();
+        let third = new_app.foreground_executor().as_ref();
+        assert_ne!(first.session_id(), second.session_id());
+        assert_ne!(first.session_id(), third.session_id());
+        assert_ne!(second.session_id(), third.session_id());
         assert!(std::sync::Arc::ptr_eq(
-            new_app.dispatcher.scheduler(),
-            cx.dispatcher.scheduler(),
+            first.scheduler(),
+            second.scheduler()
         ));
+        assert!(std::sync::Arc::ptr_eq(first.scheduler(), third.scheduler()));
         cx.read(|app| new_app.read(|new_app| assert!(!std::ptr::eq(app, new_app))));
         let window = other.add_window(|_, _| crate::Empty);
         new_app.quit();
@@ -1179,7 +987,8 @@ mod tests {
                 cx.defer(move |_| flushed.set(true));
             })
         });
-        cx.simulate_display_added(crate::DisplayId::new(2), None);
+        cx.platform()
+            .simulate_display_added(crate::DisplayId::new(2), None);
         assert!(flushed.get());
     }
 
@@ -1294,12 +1103,14 @@ mod tests {
     }
 
     #[test]
-    fn standalone_test_app_quits_after_its_last_window_handle_drops() {
-        let mut app = crate::TestApp::new();
-        let window = app.open_window(|_, _| crate::Empty);
-        let last_window = window.clone();
+    fn last_visual_context_keeps_the_app_alive_after_the_parent_drops() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| Empty);
+        let visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.run_until_parked();
+        let last_visual = visual.clone();
         let completed = Rc::new(Cell::new(false));
-        app.read(|cx| {
+        cx.read(|cx| {
             let completed = completed.clone();
             cx.on_app_quit(move |_| {
                 let completed = completed.clone();
@@ -1307,11 +1118,12 @@ mod tests {
             })
             .detach();
         });
-        drop(app);
+        drop(cx);
         assert!(!completed.get());
-        drop(window);
+        drop(visual);
         assert!(!completed.get());
-        drop(last_window);
+        assert!(window.entity(&last_visual).is_ok());
+        drop(last_visual);
         assert!(completed.get());
     }
 
@@ -1365,7 +1177,7 @@ mod tests {
     async fn test_open_with_system_and_register_url_scheme(cx: &mut TestAppContext) {
         let path = PathBuf::from("/tmp/gpui-test-platform");
         cx.update(|cx| cx.open_with_system(&path));
-        assert_eq!(cx.opened_path(), Some(path));
+        assert_eq!(cx.platform().opened_path(), Some(path));
 
         cx.update(|cx| cx.register_url_scheme("gpui-test-platform"))
             .await
@@ -1392,7 +1204,7 @@ mod tests {
         impl crate::Global for LifecycleObserved {}
 
         let mut callback = cx
-            .test_platform()
+            .platform()
             .app_lifecycle_callback
             .borrow_mut()
             .take()
@@ -1427,7 +1239,7 @@ mod tests {
             })
         });
         let mut callback = cx
-            .test_platform()
+            .platform()
             .memory_warning_callback
             .borrow_mut()
             .take()
@@ -1452,8 +1264,8 @@ mod tests {
                 actions: Vec::new(),
             });
         });
-        assert!(cx.shown_system_notifications().is_empty());
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().shown_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
 
         cx.update(|cx| {
             cx.set_app_identity("com.example.tasks", "Tasks");
@@ -1475,12 +1287,12 @@ mod tests {
         });
 
         assert_eq!(
-            cx.app_identity(),
+            cx.platform().app_identity(),
             Some(("com.example.tasks".into(), "Tasks".into()))
         );
-        assert_eq!(cx.shown_system_notifications().len(), 2);
+        assert_eq!(cx.platform().shown_system_notifications().len(), 2);
         assert_eq!(
-            cx.delivered_system_notifications(),
+            cx.platform().delivered_system_notifications(),
             [SystemNotification {
                 tag: "thread-1".into(),
                 title: "Task finished".into(),
@@ -1493,8 +1305,8 @@ mod tests {
         );
 
         cx.update(|cx| cx.dismiss_system_notification("thread-1").detach());
-        assert!(cx.delivered_system_notifications().is_empty());
-        assert_eq!(cx.dismissed_system_notifications(), ["thread-1"]);
+        assert!(cx.platform().delivered_system_notifications().is_empty());
+        assert_eq!(cx.platform().dismissed_system_notifications(), ["thread-1"]);
     }
 
     #[gpui::test]
@@ -1507,14 +1319,16 @@ mod tests {
             });
         });
 
-        cx.simulate_system_notification_response(SystemNotificationResponse {
-            tag: "thread-1".into(),
-            action_id: None,
-        });
-        cx.simulate_system_notification_response(SystemNotificationResponse {
-            tag: "thread-1".into(),
-            action_id: Some("default".into()),
-        });
+        cx.platform()
+            .simulate_system_notification_response(SystemNotificationResponse {
+                tag: "thread-1".into(),
+                action_id: None,
+            });
+        cx.platform()
+            .simulate_system_notification_response(SystemNotificationResponse {
+                tag: "thread-1".into(),
+                action_id: Some("default".into()),
+            });
 
         assert_eq!(
             responses.borrow().as_slice(),
@@ -1550,7 +1364,8 @@ mod tests {
             tag: "thread-1".into(),
             action_id: None,
         };
-        cx.simulate_system_notification_response(response.clone());
+        cx.platform()
+            .simulate_system_notification_response(response.clone());
 
         assert!(first_responses.borrow().is_empty());
         assert_eq!(second_responses.borrow().as_slice(), &[response]);
@@ -1571,18 +1386,19 @@ mod tests {
             });
         });
 
-        cx.simulate_system_notification_response(SystemNotificationResponse {
-            tag: "thread-1".into(),
-            action_id: None,
-        });
+        cx.platform()
+            .simulate_system_notification_response(SystemNotificationResponse {
+                tag: "thread-1".into(),
+                action_id: None,
+            });
 
-        assert!(cx.delivered_system_notifications().is_empty());
-        assert_eq!(cx.dismissed_system_notifications(), ["thread-1"]);
+        assert!(cx.platform().delivered_system_notifications().is_empty());
+        assert_eq!(cx.platform().dismissed_system_notifications(), ["thread-1"]);
     }
 
     #[gpui::test]
     async fn test_simulate_path_prompt_response(cx: &mut TestAppContext) {
-        assert!(!cx.did_prompt_for_paths());
+        assert!(!cx.platform().did_prompt_for_paths());
 
         let receiver = cx.update(|cx| {
             cx.prompt_for_paths(PathPromptOptions {
@@ -1592,17 +1408,17 @@ mod tests {
                 prompt: None,
             })
         });
-        assert!(cx.did_prompt_for_paths());
+        assert!(cx.platform().did_prompt_for_paths());
 
         let selected = vec![PathBuf::from("/a"), PathBuf::from("/b")];
-        cx.simulate_path_prompt_response({
+        cx.platform().simulate_path_prompt_response({
             let selected = selected.clone();
             move |options| {
                 assert!(options.multiple);
                 Some(selected)
             }
         });
-        assert!(!cx.did_prompt_for_paths());
+        assert!(!cx.platform().did_prompt_for_paths());
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, Some(selected));
@@ -1619,7 +1435,7 @@ mod tests {
             })
         });
 
-        cx.simulate_path_prompt_response(|_options| None);
+        cx.platform().simulate_path_prompt_response(|_options| None);
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);

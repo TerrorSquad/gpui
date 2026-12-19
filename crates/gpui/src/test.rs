@@ -31,6 +31,7 @@ pub use entity::TestEntityExt;
 pub use executor::TestBackgroundExecutorExt;
 #[cfg(not(target_family = "wasm"))]
 pub use executor::TestForegroundExecutorExt;
+pub(crate) use executor::scheduler;
 
 use crate::{Entity, Subscription, TestAppContext, TestDispatcher, calculate_seeds};
 use futures::StreamExt as _;

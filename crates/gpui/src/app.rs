@@ -36,12 +36,8 @@ use gpui_util::{
     collections::{FxHashMap, FxHashSet, TypeIdHashMap, TypeIdHashSet},
     debug_panic,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use headless_app_context::*;
 use http_client::{HttpClient, Url};
 use smallvec::SmallVec;
-#[cfg(any(test, feature = "test-support"))]
-pub use test_app::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
@@ -80,12 +76,14 @@ mod cell;
 mod context;
 mod drag;
 mod entity_map;
-#[cfg(any(test, feature = "test-support"))]
-mod headless_app_context;
-#[cfg(any(test, feature = "test-support"))]
-mod test_app;
+#[cfg(test)]
+mod test_app_context_tests;
 #[cfg(any(test, feature = "test-support"))]
 mod test_context;
+#[cfg(any(test, feature = "test-support"))]
+mod test_input;
+#[cfg(any(test, feature = "test-support"))]
+mod test_rendering;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 mod visual_test_context;
 

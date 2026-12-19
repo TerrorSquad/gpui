@@ -51,6 +51,13 @@ pub mod popup;
 mod threaded_dispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "benchmarks use the simulated backend internally without exporting its test interface"
+    )
+)]
 mod test;
 
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
@@ -203,13 +210,11 @@ impl Default for ActivationPolicy {
     }
 }
 
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
 pub(crate) use test::TestPlatform;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use test::TestWindow;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::dispatcher::TestDispatcher;
+pub use test::{TestPlatform, TestWindow, dispatcher::TestDispatcher};
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;

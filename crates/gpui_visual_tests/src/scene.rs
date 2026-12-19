@@ -2,9 +2,9 @@ use std::{fmt, time::Duration};
 
 use anyhow::Result;
 use gpui::{
-    AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, Hsla,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, Size, Window, rgb,
+    AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, Hsla, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Size,
+    TestAppContext, TestBackgroundExecutorExt as _, Window, rgb,
 };
 
 /// Every scale factor a scene can render at. 1.25 and 1.5 are common on Windows, and the
@@ -318,7 +318,7 @@ impl Frame {
 
 /// What a [`Frame`] gets to change the scene's window.
 pub struct FrameContext<'a> {
-    pub(crate) cx: &'a mut HeadlessAppContext,
+    pub(crate) cx: &'a mut TestAppContext,
     pub(crate) window: AnyWindowHandle,
     pub(crate) view: AnyView,
     pub(crate) offset: Point<Pixels>,
@@ -368,7 +368,7 @@ impl FrameContext<'_> {
 
     /// Advances the clock that animations read.
     pub fn advance_clock(&mut self, duration: Duration) {
-        self.cx.advance_clock(duration);
+        self.cx.background_executor().advance_clock(duration);
         self.cx.run_until_parked();
     }
 
@@ -409,7 +409,7 @@ impl FrameContext<'_> {
 
 impl<'a> FrameContext<'a> {
     pub(crate) fn new(
-        cx: &'a mut HeadlessAppContext,
+        cx: &'a mut TestAppContext,
         window: AnyWindowHandle,
         view: AnyView,
         offset: Point<Pixels>,

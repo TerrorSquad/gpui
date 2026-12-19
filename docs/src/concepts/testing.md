@@ -34,15 +34,25 @@ and `read_with` reads the result. The test emits `CounterEvent` in a second
 update. The subscriber registered by `Counter::new` changes the count to `999`
 after the update closure returns, before the next assertion.
 
+In a plain `#[test]`, create a context with `TestAppContext::single()`. Use
+`TestAppContext::builder()` if you need to supply a seed, assets, a text system
+or a renderer factory. For screenshots, use `cx.open_headless_window(...)` and
+`cx.capture_screenshot(...)` with a renderer configured.
+
 Use `VisualTestContext` to test window behavior or rendered elements.
 `cx.add_empty_window()` returns an owned visual context, and
 `cx.add_window_view(...)` returns the root entity and an owned visual context.
 Bind the visual context as `mut` for window updates and simulated input, and
 pass `&mut cx` to helpers that need to update the context.
 
-If you already have a window, use
-`VisualTestContext::from_window(window.into(), cx)`. The visual context's
-`update` method gives you both `&mut Window` and `&mut App`.
+When you need a typed `WindowHandle`, open the window with `cx.add_window(...)`
+and use `VisualTestContext::from_window(window.into(), cx)` for input simulation.
+Use the typed handle to access the root view. The visual context's `update`
+method gives you both `&mut Window` and `&mut App`.
+
+Use `cx.platform()` to inspect or control the simulated operating system. For
+example, `cx.platform().simulate_prompt_answer("Save")` answers a prompt.
+Use `cx.platform().window(window.into())` for the simulated platform window.
 
 ## Simulate input {#simulate-input}
 
@@ -96,8 +106,7 @@ the GPUI test clock can drive. Call `cx.run_until_parked()` on `TestAppContext`
 to start ready tasks without advancing time, then
 `cx.executor().advance_clock(duration)` to move the clock forward.
 
-Both `TestAppContext::run_until_parked()` and
-`VisualTestContext::run_until_parked()` deliver one scheduled frame per window
+On either context, `cx.run_until_parked()` delivers one scheduled frame per window
 without advancing virtual time. Use `cx.executor().run_until_parked()` to drain
 ready tasks without delivering a display tick.
 

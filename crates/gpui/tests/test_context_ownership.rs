@@ -1,6 +1,31 @@
 #![cfg(feature = "test-support")]
 
 use gpui::{AppAccessError, Empty, TestAppContext, WindowContext as _};
+use std::{cell::RefCell, rc::Rc};
+
+#[test]
+fn text_is_literal_and_key_sequences_ignore_extra_whitespace() {
+    let mut cx = TestAppContext::single();
+    let mut window = cx.add_empty_window();
+    let keys = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|app| {
+        let keys = keys.clone();
+        app.observe_keystrokes(move |event, _, _| keys.borrow_mut().push(event.keystroke.clone()))
+    });
+
+    window.simulate_input("A -é");
+    let typed = keys.take();
+    assert_eq!(typed.len(), 4);
+    for (stroke, character) in typed.iter().zip(["A", " ", "-", "é"]) {
+        assert_eq!(stroke.key_char.as_deref(), Some(character));
+    }
+
+    window.simulate_keystrokes("  left\t  right ");
+    let sequence = keys.take();
+    assert_eq!(sequence.len(), 2);
+    assert_eq!(sequence[0].key, "left");
+    assert_eq!(sequence[1].key, "right");
+}
 
 #[test]
 fn visual_contexts_share_the_app_without_borrowing_the_parent() {

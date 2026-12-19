@@ -17,14 +17,14 @@ use std::{
     rc::{Rc, Weak},
 };
 
-pub(crate) struct TestWindowState {
+pub(super) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
-    pub(crate) bounds: Bounds<Pixels>,
-    pub(crate) handle: AnyWindowHandle,
+    bounds: Bounds<Pixels>,
+    handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
     title: Option<String>,
     #[cfg(target_os = "macos")]
-    pub(crate) edited: bool,
+    edited: bool,
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     document_path: Option<std::path::PathBuf>,
     previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
@@ -70,10 +70,10 @@ pub(crate) struct TestWindowState {
     start_external_drag_result: bool,
 }
 
-/// Only the window returned by `open_window` owns the registration. Inspection
-/// handles share its state but cannot keep a closed window in the registry.
-pub(crate) struct TestWindow(
-    pub(crate) Rc<Mutex<TestWindowState>>,
+/// A simulated platform window. A handle obtained from [`TestPlatform::window`]
+/// does not keep the corresponding application window open.
+pub struct TestWindow(
+    pub(super) Rc<Mutex<TestWindowState>>,
     Option<(Weak<TestPlatform>, crate::WindowId)>,
 );
 
@@ -223,6 +223,17 @@ impl TestWindow {
         should_close
     }
 
+    /// Requests an immediate redraw and presentation even when no frame is scheduled.
+    /// Call between app updates. This does not drain tasks or advance virtual time.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn force_frame(&self) {
+        self.simulate_frame_request(RequestFrameOptions {
+            force_render: true,
+            require_presentation: true,
+            ..Default::default()
+        });
+    }
+
     pub(crate) fn simulate_scheduled_frame(&self) -> bool {
         self.frame_scheduled() && self.simulate_frame_request(RequestFrameOptions::default())
     }
@@ -243,8 +254,9 @@ impl TestWindow {
         self.0.lock().frame_scheduled.get()
     }
 
+    /// Simulates a change in whether the platform is presenting this window.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_visibility_change(&self, visibility: WindowVisibility) {
+    pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
         let callback = {
             let mut state = self.0.lock();
             state.visibility = visibility;
@@ -256,8 +268,9 @@ impl TestWindow {
         }
     }
 
+    /// Simulates a visible viewport change without resizing the window's layout area.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_visual_viewport_change(&self, bounds: Bounds<Pixels>) {
+    pub fn simulate_visual_viewport_change(&self, bounds: Bounds<Pixels>) {
         let callback = {
             let mut state = self.0.lock();
             state.visual_viewport = Some(bounds);
@@ -269,7 +282,8 @@ impl TestWindow {
         }
     }
 
-    pub(crate) fn simulate_resize(&mut self, size: Size<Pixels>) {
+    /// Simulates the user resizing the window to the given logical size.
+    pub fn simulate_resize(&mut self, size: Size<Pixels>) {
         let scale_factor = self.scale_factor();
         let mut lock = self.0.lock();
         // Always update bounds, even if no callback is registered
@@ -284,7 +298,7 @@ impl TestWindow {
 
     /// Simulates a display scale change through the resize callback, preserving logical bounds.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_scale_factor_change(&mut self, scale_factor: f32) {
+    pub fn simulate_scale_factor_change(&mut self, scale_factor: f32) {
         let size = {
             let mut lock = self.0.lock();
             lock.scale_factor = scale_factor;
@@ -303,8 +317,9 @@ impl TestWindow {
         self.0.lock().active_status_change_callback = Some(callback);
     }
 
+    /// Simulates the platform changing how the window is decorated.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_decorations_change(&self, decorations: Decorations) {
+    pub fn simulate_decorations_change(&self, decorations: Decorations) {
         let mut lock = self.0.lock();
         lock.decorations = decorations;
         let Some(mut callback) = lock.appearance_change_callback.take() else {

@@ -3559,7 +3559,7 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, Bounds, ContentMask, Corners, Pixels, ScaledPixels, Size, TestAppContext,
-        size,
+        TestBackgroundExecutorExt as _, size,
     };
     use proptest::prelude::*;
     use std::collections::BTreeSet;
@@ -3978,7 +3978,7 @@ mod tests {
             match step {
                 1 => {
                     cx.run_until_parked();
-                    cx.dispatcher
+                    cx.background_executor()
                         .advance_clock(std::time::Duration::from_millis(600));
                     cx.run_until_parked();
                     let hovered = draw_window(window, cx);
@@ -4155,7 +4155,7 @@ mod tests {
             if config.paint == TreePaint::Controls && step == 2 {
                 apps[0].run_until_parked();
                 apps[0]
-                    .dispatcher
+                    .background_executor()
                     .advance_clock(std::time::Duration::from_millis(600));
                 apps[0].run_until_parked();
                 let [hovered, refreshed] =
@@ -4332,7 +4332,11 @@ mod tests {
                         root.update(cx, |tree, cx| tree.apply_mutation(mutation, cx));
                     }
                     60..68 => root.update(cx, |tree, cx| tree.churn_element_ids(cx)),
-                    68..76 => cx.simulate_window_resize(*window, window_size),
+                    68..76 => cx
+                        .platform()
+                        .window(*window)
+                        .unwrap()
+                        .simulate_resize(window_size),
                     76..82 => cx
                         .update_window(*window, |_, window, _| window.set_rem_size(rem_size))
                         .expect("window should remain open"),

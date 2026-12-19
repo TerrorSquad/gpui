@@ -1,12 +1,11 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppContext, AssetSource, BackgroundExecutor, Bounds,
-    ClipboardItem, Entity, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, Point,
-    Render, Result, Size, Task, TextSystem, VisualTestPlatform, Window, WindowBounds, WindowHandle,
-    WindowOptions, app::test_context::TestRuntime,
+    Action, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource, Bounds, Entity,
+    Global, GlobalContext, InputEvent, Keystroke, Modifiers, MouseButton, Pixels, Platform, Point,
+    Render, Result, Size, VisualTestPlatform, Window, WindowBounds, WindowHandle, WindowOptions,
+    app::test_context::TestRuntime, app::test_input,
 };
 use anyhow::anyhow;
-use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 /// A test context that uses real macOS rendering instead of mocked rendering.
 /// This is used for visual tests that need to capture actual screenshots.
@@ -20,10 +19,6 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 #[derive(Clone)]
 pub struct VisualTestAppContext {
     runtime: Rc<TestRuntime<VisualTestPlatform>>,
-    /// The background executor for running async tasks
-    pub background_executor: BackgroundExecutor,
-    /// The foreground executor for running tasks on the main thread
-    pub foreground_executor: ForegroundExecutor,
 }
 
 impl VisualTestAppContext {
@@ -59,13 +54,19 @@ impl VisualTestAppContext {
         // with controllable TestDispatcher for deterministic task scheduling
         let platform = Rc::new(VisualTestPlatform::new(platform, seed));
 
-        let runtime = TestRuntime::start(platform, asset_source);
-
         Self {
-            background_executor: runtime.app.background_executor().clone(),
-            foreground_executor: runtime.app.foreground_executor().clone(),
-            runtime: Rc::new(runtime),
+            runtime: Rc::new(TestRuntime::start(platform, asset_source)),
         }
+    }
+
+    /// The embedded application driven by this context.
+    pub fn application_handle(&self) -> &ApplicationHandle {
+        &self.runtime.app
+    }
+
+    /// Returns the offscreen platform driving this application.
+    pub fn platform(&self) -> &VisualTestPlatform {
+        &self.runtime.platform
     }
 
     /// Opens a window positioned off-screen for invisible rendering.
@@ -89,7 +90,7 @@ impl VisualTestAppContext {
             size,
         };
 
-        self.runtime.app.open_window(
+        self.application_handle().open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
@@ -109,79 +110,42 @@ impl VisualTestAppContext {
         self.open_offscreen_window(size(px(1280.0), px(800.0)), build_root)
     }
 
-    /// Returns the text system used by this context.
-    pub fn text_system(&self) -> &Arc<TextSystem> {
-        self.runtime.app.text_system()
-    }
-
-    /// Returns the background executor.
-    pub fn executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
-    }
-
-    /// Returns the foreground executor.
-    pub fn foreground_executor(&self) -> ForegroundExecutor {
-        self.foreground_executor.clone()
-    }
-
     /// Runs all pending foreground and background tasks until there's nothing left to do.
     /// This is essential for processing async operations like tooltip timers.
     pub fn run_until_parked(&self) {
-        self.runtime.platform.dispatcher().run_until_parked();
+        self.platform().dispatcher().run_until_parked();
     }
 
     /// Advances the simulated clock by the given duration and processes any tasks
     /// that become ready. This is essential for testing time-based behaviors like
     /// tooltip delays.
     pub fn advance_clock(&self, duration: Duration) {
-        self.runtime.platform.dispatcher().advance_clock(duration);
+        self.platform().dispatcher().advance_clock(duration);
     }
 
     /// Updates the app state.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        self.runtime.app.update(f)
+        self.application_handle().update(f)
     }
 
     /// Reads from the app state.
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        self.runtime.app.read(f)
+        self.application_handle().read(f)
     }
 
-    /// Updates a window.
-    pub fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        AppContext::update_window(self, window, f)
-    }
-
-    /// Spawns a task on the foreground executor.
-    pub fn spawn<F, R>(&self, f: F) -> Task<R>
-    where
-        F: Future<Output = R> + 'static,
-        R: 'static,
-    {
-        self.foreground_executor.spawn(f)
-    }
-
-    /// Checks if a global of type G exists.
+    /// Returns whether the application has a global of type `G`.
     pub fn has_global<G: Global>(&self) -> bool {
         self.read(App::has_global::<G>)
     }
 
-    /// Reads a global value.
-    pub fn read_global<G: Global, R>(&self, f: impl FnOnce(&G, &App) -> R) -> R {
-        self.runtime.app.read_global(f)
-    }
-
-    /// Sets a global value.
+    /// Sets or replaces a global.
     pub fn set_global<G: Global>(&mut self, global: G) {
-        self.update(|cx| cx.set_global(global));
+        self.update(|app| app.set_global(global))
     }
 
-    /// Updates a global value.
-    pub fn update_global<G: Global, R>(&mut self, f: impl FnOnce(&mut G, &mut App) -> R) -> R {
-        self.update(|cx| cx.update_global(f))
+    /// Updates an existing global. Panics if the global is absent.
+    pub fn update_global<G: Global, R>(&mut self, update: impl FnOnce(&mut G, &mut App) -> R) -> R {
+        self.update(|app| app.update_global(update))
     }
 
     /// Simulates a sequence of keystrokes on the given window.
@@ -189,9 +153,7 @@ impl VisualTestAppContext {
     /// Keystrokes are specified as a space-separated string, e.g., "cmd-p escape".
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
         let os = self.read(|cx| cx.platform_info().os);
-        for keystroke_text in keystrokes.split_whitespace() {
-            let keystroke = Keystroke::parse_with_os(keystroke_text, os)
-                .unwrap_or_else(|_| panic!("Invalid keystroke: {}", keystroke_text));
+        for keystroke in test_input::keystrokes(keystrokes, os) {
             self.dispatch_keystroke(window, keystroke);
         }
         self.run_until_parked();
@@ -207,13 +169,7 @@ impl VisualTestAppContext {
 
     /// Simulates typing text input on the given window.
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
-        for char in input.chars() {
-            let key = char.to_string();
-            let keystroke = Keystroke {
-                modifiers: Modifiers::default(),
-                key: key.clone(),
-                key_char: Some(key),
-            };
+        for keystroke in test_input::text(input) {
             self.dispatch_keystroke(window, keystroke);
         }
         self.run_until_parked();
@@ -229,11 +185,7 @@ impl VisualTestAppContext {
     ) {
         self.simulate_event(
             window,
-            MouseMoveEvent {
-                position,
-                modifiers,
-                pressed_button: button.into(),
-            },
+            test_input::mouse_move(position, button.into(), modifiers),
         );
     }
 
@@ -245,16 +197,7 @@ impl VisualTestAppContext {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(
-            window,
-            MouseDownEvent {
-                position,
-                modifiers,
-                button,
-                click_count: 1,
-                first_mouse: false,
-            },
-        );
+        self.simulate_event(window, test_input::mouse_down(position, button, modifiers));
     }
 
     /// Simulates a mouse up event.
@@ -265,15 +208,7 @@ impl VisualTestAppContext {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(
-            window,
-            MouseUpEvent {
-                position,
-                modifiers,
-                button,
-                click_count: 1,
-            },
-        );
+        self.simulate_event(window, test_input::mouse_up(position, button, modifiers));
     }
 
     /// Simulates a click (mouse down followed by mouse up).
@@ -305,16 +240,6 @@ impl VisualTestAppContext {
         self.run_until_parked();
     }
 
-    /// Writes to the clipboard.
-    pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.runtime.platform.write_to_clipboard(item);
-    }
-
-    /// Reads from the clipboard.
-    pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.runtime.platform.read_from_clipboard()
-    }
-
     /// Waits for a condition to become true, with a timeout.
     pub async fn wait_for<T: 'static>(
         &mut self,
@@ -333,7 +258,8 @@ impl VisualTestAppContext {
             }
 
             self.run_until_parked();
-            self.background_executor
+            self.application_handle()
+                .background_executor()
                 .timer(Duration::from_millis(10))
                 .await;
         }
@@ -350,7 +276,8 @@ impl VisualTestAppContext {
 
     /// Waits for animations to complete by waiting a couple of frames.
     pub async fn wait_for_animations(&self) {
-        self.background_executor
+        self.application_handle()
+            .background_executor()
             .timer(Duration::from_millis(32))
             .await;
         self.run_until_parked();

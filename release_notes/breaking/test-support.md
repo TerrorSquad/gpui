@@ -4,13 +4,19 @@ import entity and executor helpers.
 
 ## Migrate tests using `test-support`
 
-**Application access.** `TestAppContext`, `HeadlessAppContext` and
+**Application access.** `TestAppContext` and
 `VisualTestAppContext` no longer expose `.app`. Import `gpui::AppContext`
 and replace `cx.app.borrow()` and `cx.app.borrow_mut()` with
 `cx.read_app(|app| ...)` and `cx.update_app(|app| ...)`. To keep a handle
 from a `TestAppContext`, use `cx.application_handle().clone()`.
-`TestApp`, `HeadlessAppContext` and `VisualTestAppContext` request shutdown
+`TestAppContext` and `VisualTestAppContext` request shutdown
 when their last owner is dropped.
+
+Call `set_image_decoder`, `set_name`, `disable_accessibility` and
+`refresh_windows` (formerly `refresh`) on the app inside `cx.update(...)`.
+
+**Globals.** Import `gpui::AppContext` to use `cx.read_global(...)`. The other
+global helpers remain available directly on the test context.
 
 **Entity and executor helpers.** If you import `gpui::prelude::*`, no new
 imports are needed. Otherwise, import the traits you use:
@@ -32,8 +38,10 @@ For animations, use `cx.executor().advance_clock(duration)` between frames.
 **Input simulation.** `Window::simulate_mouse_move` is deprecated and no
 longer reveals a hidden cursor. Use `VisualTestContext::simulate_mouse_move`
 for platform input or `Window::dispatch_mouse_move` for direct dispatch
-inside a window update. `VisualTestContext::simulate_event` and
-`TestAppWindow::simulate_event` now deliver a pending frame before hit testing.
+inside a window update. `VisualTestContext::simulate_event` now delivers a
+pending frame before hit testing. `simulate_input` types literal text without
+extra leading or trailing key events. `simulate_keystrokes` accepts whitespace
+between key names.
 
 **State overrides.** Instead of the deprecated `Window::set_modifiers`, use
 `VisualTestContext::simulate_modifiers_change` to send a modifier event.

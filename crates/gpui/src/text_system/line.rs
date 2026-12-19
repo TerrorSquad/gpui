@@ -1555,8 +1555,9 @@ mod tests {
         paint: impl Fn(&mut Window, &mut App) + 'static,
     ) {
         let window = cx.add_window(move |_, _| UnderlineHandlerTestView(Rc::new(paint)));
+        let mut platform_window = cx.platform().window(window.into()).unwrap();
         for scale in [1., 1.25, 1.5, 2., 3.] {
-            cx.simulate_window_scale_factor_change(window.into(), scale);
+            platform_window.simulate_scale_factor_change(scale);
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
@@ -1663,11 +1664,9 @@ mod tests {
     }
 
     fn test_glyph_scenes(cx: &TestAppContext, paint: impl Fn(&mut Window, &mut App) + 'static) {
-        let mut cx = TestAppContext::build_with_text_system(
-            cx.dispatcher.clone(),
-            None,
-            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
-        );
+        let mut cx = cx.new_app_with_text_system(Arc::new(
+            crate::text_system::font_resolution_tests::CountingTextSystem::new(1),
+        ));
         test_underline_handler_at_scales(&mut cx, paint);
         cx.quit();
     }
