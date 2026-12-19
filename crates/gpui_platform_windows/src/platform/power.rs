@@ -121,8 +121,11 @@ unsafe extern "system" fn changed(mode: EFFECTIVE_POWER_MODE, context: *const c_
     };
     #[expect(non_upper_case_globals, reason = "Windows SDK constants")]
     let mode = match mode {
-        EffectivePowerModeBatterySaver | EffectivePowerModeBetterBattery => PowerMode::LowPower,
-        EffectivePowerModeBalanced => PowerMode::Balanced,
+        EffectivePowerModeBatterySaver => PowerMode::LowPower,
+        // "Best power efficiency" is a common default on battery. Applications
+        // don't throttle for it, and `LowPower` caps frame rates, so only
+        // Battery Saver counts as low power.
+        EffectivePowerModeBetterBattery | EffectivePowerModeBalanced => PowerMode::Balanced,
         EffectivePowerModeHighPerformance | EffectivePowerModeMaxPerformance => {
             PowerMode::HighPower
         }
@@ -190,8 +193,8 @@ mod tests {
         assert!(platform.power_saving_notification.borrow().is_none());
         for mode in [
             EffectivePowerModeBalanced,
-            EffectivePowerModeBetterBattery,
             EffectivePowerModeBatterySaver,
+            EffectivePowerModeBetterBattery,
             EffectivePowerModeHighPerformance,
             EffectivePowerModeMaxPerformance,
             EFFECTIVE_POWER_MODE(-1),
@@ -211,6 +214,7 @@ mod tests {
             *modes.borrow(),
             [
                 PowerMode::LowPower,
+                PowerMode::Balanced,
                 PowerMode::HighPower,
                 PowerMode::Unknown
             ]
