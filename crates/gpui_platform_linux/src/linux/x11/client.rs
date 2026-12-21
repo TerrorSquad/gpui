@@ -203,6 +203,8 @@ pub(crate) struct X11ClientState {
 
     pub(crate) gpu_context: GpuContext,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
+    /// Whether the X server gave us a GPU through DRI3 at startup.
+    server_has_gpu: bool,
 
     pub(crate) scale_factor: f32,
 
@@ -511,6 +513,7 @@ impl X11Connection {
 
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
+        let server_has_gpu = compositor_gpu.is_some();
 
         let xcb_connection = Rc::new(xcb_connection);
 
@@ -543,6 +546,7 @@ impl X11Connection {
                 pinch_scale: 1.0,
                 gpu_context: Rc::new(RefCell::new(None)),
                 compositor_gpu,
+                server_has_gpu,
                 scale_factor,
 
                 xkb_context,
@@ -1737,6 +1741,7 @@ impl X11Client {
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
+        let server_has_gpu = state.server_has_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database
@@ -1748,6 +1753,7 @@ impl X11Client {
             state.common.borrow().foreground_executor.clone(),
             state.gpu_context.clone(),
             compositor_gpu,
+            server_has_gpu,
             params,
             &xcb_connection,
             client_side_decorations_supported,

@@ -234,11 +234,12 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
     set
 }
 
-/// The visual for a new window: a transparent (32-bit ARGB) one only while a compositing
-/// manager runs. Without one the X server never blends the alpha channel, and some drivers
-/// present nothing into an ARGB window then (Mesa's lavapipe before 24.0 leaves it black).
-fn pick_visual(set: &VisualSet, compositing: bool) -> Visual {
-    let preferred = if compositing {
+/// The visual for a new window: transparent (32-bit ARGB), unless there is neither a
+/// compositing manager nor a GPU on the X server. Mesa's lavapipe before 24.0 draws nothing
+/// into an ARGB window, and without a compositing manager its alpha channel isn't used.
+/// With a GPU the window stays ARGB, so a compositing manager started later can blend it.
+fn pick_visual(set: &VisualSet, compositing: bool, server_has_gpu: bool) -> Visual {
+    let preferred = if compositing || server_has_gpu {
         set.transparent.or(set.opaque)
     } else {
         set.opaque.or(set.transparent)
@@ -519,6 +520,7 @@ impl X11WindowState {
         executor: ForegroundExecutor,
         gpu_context: gpui_renderer_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
+        server_has_gpu: bool,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
@@ -545,7 +547,7 @@ impl X11WindowState {
         let visual_set = find_visuals(xcb, x_screen_index);
 
         let compositing = compositing_manager_running(xcb, x_screen_index);
-        let visual = pick_visual(&visual_set, compositing);
+        let visual = pick_visual(&visual_set, compositing, server_has_gpu);
         log::info!("Using {:?}", visual);
 
         let colormap = if visual.colormap != 0 {
@@ -966,6 +968,7 @@ impl X11Window {
         executor: ForegroundExecutor,
         gpu_context: gpui_renderer_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
+        server_has_gpu: bool,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
@@ -986,6 +989,7 @@ impl X11Window {
                 executor,
                 gpu_context,
                 compositor_gpu,
+                server_has_gpu,
                 params,
                 xcb,
                 client_side_decorations_supported,
@@ -2257,7 +2261,7 @@ mod tests {
     use gpui::size;
 
     #[test]
-    fn transparent_visual_only_while_compositing() {
+    fn opaque_visual_only_without_compositing_and_gpu() {
         let visual = |id| Visual {
             id,
             colormap: 0,
@@ -2271,12 +2275,14 @@ mod tests {
             black_pixel: 0,
         };
         let both = set(Some(visual(2)), Some(visual(3)));
-        assert_eq!(pick_visual(&both, true).id, 3);
-        assert_eq!(pick_visual(&both, false).id, 2);
+        assert_eq!(pick_visual(&both, true, true).id, 3);
+        assert_eq!(pick_visual(&both, true, false).id, 3);
+        assert_eq!(pick_visual(&both, false, true).id, 3);
+        assert_eq!(pick_visual(&both, false, false).id, 2);
         // whichever there is, else the root window's
-        assert_eq!(pick_visual(&set(Some(visual(2)), None), true).id, 2);
-        assert_eq!(pick_visual(&set(None, Some(visual(3))), false).id, 3);
-        assert_eq!(pick_visual(&set(None, None), true).id, 1);
+        assert_eq!(pick_visual(&set(Some(visual(2)), None), true, false).id, 2);
+        assert_eq!(pick_visual(&set(None, Some(visual(3))), false, false).id, 3);
+        assert_eq!(pick_visual(&set(None, None), true, false).id, 1);
     }
 
     #[test]
