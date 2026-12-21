@@ -234,10 +234,8 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
     set
 }
 
-/// The visual for a new window: transparent (32-bit ARGB), unless there is neither a
-/// compositing manager nor a GPU on the X server. Mesa's lavapipe before 24.0 draws nothing
-/// into an ARGB window, and without a compositing manager its alpha channel isn't used.
-/// With a GPU the window stays ARGB, so a compositing manager started later can blend it.
+/// Windows with a transparent visual stay black on lavapipe before Mesa 24.0, so avoid it
+/// when there is no GPU and nothing to blend the window.
 fn pick_visual(set: &VisualSet, compositing: bool, server_has_gpu: bool) -> Visual {
     let preferred = if compositing || server_has_gpu {
         set.transparent.or(set.opaque)
@@ -2279,7 +2277,6 @@ mod tests {
         assert_eq!(pick_visual(&both, true, false).id, 3);
         assert_eq!(pick_visual(&both, false, true).id, 3);
         assert_eq!(pick_visual(&both, false, false).id, 2);
-        // whichever there is, else the root window's
         assert_eq!(pick_visual(&set(Some(visual(2)), None), true, false).id, 2);
         assert_eq!(pick_visual(&set(None, Some(visual(3))), false, false).id, 3);
         assert_eq!(pick_visual(&set(None, None), true, false).id, 1);

@@ -203,7 +203,6 @@ pub(crate) struct X11ClientState {
 
     pub(crate) gpu_context: GpuContext,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
-    /// Whether the X server gave us a GPU through DRI3 at startup.
     server_has_gpu: bool,
 
     pub(crate) scale_factor: f32,
@@ -2319,8 +2318,6 @@ fn detect_compositor_gpu(
     crate::linux::compositor_gpu_hint_from_dev_t(metadata.rdev())
 }
 
-/// Whether a compositing manager runs on X screen `screen_index`: it owns the
-/// `_NET_WM_CM_S<screen number>` selection (EWMH, "Compositing Managers").
 pub(crate) fn compositing_manager_running(
     xcb_connection: &XCBConnection,
     screen_index: usize,
@@ -2343,7 +2340,7 @@ pub(crate) fn compositing_manager_running(
 }
 
 fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window) -> bool {
-    // Method 1: the compositing manager selection of screen 0, whose root this is
+    // Method 1: Check for _NET_WM_CM_S0
     let method1 = compositing_manager_running(xcb_connection, 0);
 
     // Method 2: Check for _NET_WM_CM_OWNER
